@@ -11,6 +11,7 @@ import argparse
 import json
 import sys
 import time
+from pathlib import Path
 from typing import Optional, Sequence, Tuple
 
 import cv2
@@ -73,6 +74,16 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         type=int,
         default=0,
         help="Stop after N frames; 0 runs until Q/Esc or window close",
+    )
+    parser.add_argument(
+        "--record-raw",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help=(
+            "Record camera frames without overlays (MP4 by default, "
+            "or MJPG when PATH ends in .avi)"
+        ),
     )
     return parser.parse_args(argv)
 
@@ -202,6 +213,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     frame_count = 0
     read_failures = 0
     fps = 0.0
+    raw_writer: Optional[cv2.VideoWriter] = None
 
     print(
         "Camera opened: index={} backend={} actual={}x{} reported_fps={:.1f}".format(
@@ -256,6 +268,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             read_failures = 0
             frame_count += 1
 
+            if args.record_raw is not None:
+                if raw_writer is None:
+                    output_path = args.record_raw.expanduser().resolve()
+                    output_path.parent.mkdir(parents=True, exist_ok=True)
+                    frame_height, frame_width = frame.shape[:2]
+                    use_avi = output_path.suffix.lower() == ".avi"
+                    raw_writer = cv2.VideoWriter(
+                        str(output_path),
+                        cv2.VideoWriter_fourcc(
+                            *("MJPG" if use_avi else "mp4v")
+                        ),
+                        max(1.0, float(args.fps)),
+                        (frame_width, frame_height),
+                    )
+                    if not raw_writer.isOpened():
+                        raw_writer.release()
+                        raw_writer = None
+                        raise RuntimeError(
+                            "Cannot open raw recording output: {}".format(
+                                output_path
+                            )
+                        )
+                    print(
+                        "Recording raw camera frames to {}".format(output_path),
+                        flush=True,
+                    )
+                raw_writer.write(frame)
+
             if mode_value == 0:
                 result = off_result()
             else:
@@ -288,7 +328,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     requested_mode = int(chr(key))
                     if requested_mode != mode_value:
                         mode_value = requested_mode
-                        detector.reset()
+                        if requested_mode == 0:
+                            detector.reset()
                         print(
                             "Mode command: {} {}".format(
                                 mode_value,
@@ -310,6 +351,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("Interrupted by user", flush=True)
     finally:
         capture.release()
+        if raw_writer is not None:
+            raw_writer.release()
         cv2.destroyAllWindows()
         print(
             "Camera released; processed {} frames".format(frame_count),

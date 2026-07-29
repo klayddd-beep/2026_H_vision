@@ -72,7 +72,11 @@ def embedded_config() -> Dict[str, Any]:
             "min_line_length_ratio": 0.09,
             "max_line_gap": 18,
             "max_segments": 80,
+            "parallel_tolerance_deg": 9.0,
             "orthogonal_tolerance_deg": 14.0,
+            "min_stroke_width_px": 4.0,
+            "max_stroke_width_ratio": 0.28,
+            "max_centerlines": 36,
             "intersection_margin_px": 30.0,
             "intersection_cluster_px": 22.0,
             "ray_length_ratio": 0.08,
@@ -178,7 +182,11 @@ def validate_config(config: Dict[str, Any]) -> None:
         "cross.min_line_length_ratio",
         "cross.max_line_gap",
         "cross.max_segments",
+        "cross.parallel_tolerance_deg",
         "cross.orthogonal_tolerance_deg",
+        "cross.min_stroke_width_px",
+        "cross.max_stroke_width_ratio",
+        "cross.max_centerlines",
         "cross.intersection_margin_px",
         "cross.intersection_cluster_px",
         "cross.ray_length_ratio",
@@ -284,11 +292,13 @@ class TargetDetector:
         self.pending_center: Optional[np.ndarray] = None
         self.pending_radii: Optional[np.ndarray] = None
         self.pending_count = 0
+        self.low_search_anchor: Optional[np.ndarray] = None
 
     def reset(self) -> None:
         self.last_mode = None
         self.transition_cross_streak = 0
         self.transition_cross_ready = False
+        self.low_search_anchor = None
         self._clear_track()
 
     def _clear_track(self) -> None:
@@ -771,6 +781,180 @@ class TargetDetector:
                     break
         return last_supported
 
+    @staticmethod
+    def _centerline_intersection(
+        first: Tuple[float, float, float, float, Tuple[int, int, int, int], Tuple[int, int, int, int]],
+        second: Tuple[float, float, float, float, Tuple[int, int, int, int], Tuple[int, int, int, int]],
+    ) -> Optional[Tuple[float, float]]:
+        first_angle, first_rho = first[0], first[1]
+        second_angle, second_rho = second[0], second[1]
+        first_nx = -math.sin(first_angle)
+        first_ny = math.cos(first_angle)
+        second_nx = -math.sin(second_angle)
+        second_ny = math.cos(second_angle)
+        determinant = first_nx * second_ny - first_ny * second_nx
+        if abs(determinant) < 1e-6:
+            return None
+        x = (
+            first_rho * second_ny - first_ny * second_rho
+        ) / determinant
+        y = (
+            first_nx * second_rho - first_rho * second_nx
+        ) / determinant
+        return float(x), float(y)
+
+    def _build_stroke_centerlines(
+        self,
+        segments: List[Tuple[int, int, int, int]],
+        minimum_dimension: int,
+    ) -> List[
+        Tuple[
+            float,
+            float,
+            float,
+            float,
+            Tuple[int, int, int, int],
+            Tuple[int, int, int, int],
+        ]
+    ]:
+        """Pair parallel stroke edges and return their medial lines.
+
+        HoughLinesP sees two edge lines for every thick black stroke. Directly
+        intersecting those edges produces four corners around the real cross
+        center and becomes unstable as line width grows. Pairing the parallel
+        edges first makes the result independent of the apparent stroke width.
+        """
+        parallel_tolerance = math.radians(
+            float(config_value(self.config, "cross.parallel_tolerance_deg"))
+        )
+        minimum_width = float(
+            config_value(self.config, "cross.min_stroke_width_px")
+        )
+        maximum_width = minimum_dimension * float(
+            config_value(self.config, "cross.max_stroke_width_ratio")
+        )
+        minimum_overlap = max(
+            5.0,
+            minimum_dimension
+            * float(config_value(self.config, "cross.min_line_length_ratio"))
+            * 0.22,
+        )
+        prepared = []
+        for segment in segments:
+            angle = self._line_angle(segment)
+            midpoint_x = 0.5 * (segment[0] + segment[2])
+            midpoint_y = 0.5 * (segment[1] + segment[3])
+            length = math.hypot(
+                segment[2] - segment[0], segment[3] - segment[1]
+            )
+            prepared.append(
+                (
+                    segment,
+                    angle,
+                    midpoint_x,
+                    midpoint_y,
+                    length,
+                )
+            )
+
+        centerlines = []
+        for index, first in enumerate(prepared):
+            for second in prepared[index + 1 :]:
+                angle_error = self._angle_distance(first[1], second[1])
+                if angle_error > parallel_tolerance:
+                    continue
+
+                doubled_x = math.cos(2.0 * first[1]) + math.cos(2.0 * second[1])
+                doubled_y = math.sin(2.0 * first[1]) + math.sin(2.0 * second[1])
+                angle = 0.5 * math.atan2(doubled_y, doubled_x)
+                if angle < 0.0:
+                    angle += math.pi
+                direction_x = math.cos(angle)
+                direction_y = math.sin(angle)
+                normal_x = -direction_y
+                normal_y = direction_x
+                rho_first = first[2] * normal_x + first[3] * normal_y
+                rho_second = second[2] * normal_x + second[3] * normal_y
+                stroke_width = abs(rho_first - rho_second)
+                if not minimum_width <= stroke_width <= maximum_width:
+                    continue
+
+                first_segment = first[0]
+                second_segment = second[0]
+                first_projection_a = (
+                    first_segment[0] * direction_x
+                    + first_segment[1] * direction_y
+                )
+                first_projection_b = (
+                    first_segment[2] * direction_x
+                    + first_segment[3] * direction_y
+                )
+                second_projection_a = (
+                    second_segment[0] * direction_x
+                    + second_segment[1] * direction_y
+                )
+                second_projection_b = (
+                    second_segment[2] * direction_x
+                    + second_segment[3] * direction_y
+                )
+                first_min = min(first_projection_a, first_projection_b)
+                first_max = max(first_projection_a, first_projection_b)
+                second_min = min(second_projection_a, second_projection_b)
+                second_max = max(second_projection_a, second_projection_b)
+                overlap = max(
+                    0.0,
+                    min(first_max, second_max)
+                    - max(first_min, second_min),
+                )
+                if overlap < minimum_overlap:
+                    continue
+
+                angle_score = 1.0 - angle_error / max(
+                    parallel_tolerance, 1e-6
+                )
+                overlap_score = min(
+                    1.0, overlap / max(min(first[4], second[4]), 1.0)
+                )
+                length_score = min(
+                    1.0,
+                    (first[4] + second[4])
+                    / max(0.45 * minimum_dimension, 1.0),
+                )
+                score = (
+                    0.38 * angle_score
+                    + 0.34 * overlap_score
+                    + 0.28 * length_score
+                )
+                centerlines.append(
+                    (
+                        angle,
+                        0.5 * (rho_first + rho_second),
+                        stroke_width,
+                        score,
+                        first[0],
+                        second[0],
+                    )
+                )
+
+        deduplicated = []
+        for candidate in sorted(
+            centerlines, key=lambda item: item[3], reverse=True
+        ):
+            duplicate = any(
+                self._angle_distance(candidate[0], existing[0])
+                <= math.radians(3.0)
+                and abs(candidate[1] - existing[1])
+                <= max(3.0, 0.14 * max(candidate[2], existing[2]))
+                for existing in deduplicated
+            )
+            if not duplicate:
+                deduplicated.append(candidate)
+            if len(deduplicated) >= max(
+                2, int(config_value(self.config, "cross.max_centerlines"))
+            ):
+                break
+        return deduplicated
+
     def _detect_cross(
         self,
         gray: np.ndarray,
@@ -824,15 +1008,18 @@ class TargetDetector:
             result.reason = "fewer_than_two_line_segments"
             return result
 
+        centerlines = self._build_stroke_centerlines(
+            segments, minimum_dimension
+        )
+        if len(centerlines) < 2:
+            result.reason = "fewer_than_two_stroke_centerlines"
+            return result
+
         tolerance = math.radians(
             float(config_value(self.config, "cross.orthogonal_tolerance_deg"))
         )
         segment_margin = float(
             config_value(self.config, "cross.intersection_margin_px")
-        )
-        frame_margin = segment_margin
-        cluster_radius = float(
-            config_value(self.config, "cross.intersection_cluster_px")
         )
         ray_length = max(
             8,
@@ -845,29 +1032,43 @@ class TargetDetector:
         min_ray_support = float(
             config_value(self.config, "cross.min_ray_support")
         )
+        # Adaptive thresholding intentionally removes slowly varying dark
+        # regions. Once a 2 cm target stroke grows wider than the adaptive
+        # block, that also removes the stroke interior. Otsu restores only the
+        # dark support map used to verify centerlines; Hough geometry still
+        # comes from Canny edges, so shadows alone cannot create a result.
+        _, global_dark = cv2.threshold(
+            gray,
+            0,
+            255,
+            cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU,
+        )
+        support_binary = cv2.bitwise_or(binary, global_dark)
 
         candidates: List[
-            Tuple[Tuple[float, float], float, float, float]
+            Tuple[Tuple[float, float], float, float, float, float]
         ] = []
-        for index, first in enumerate(segments):
-            angle_first = self._line_angle(first)
-            length_first = math.hypot(
-                first[2] - first[0], first[3] - first[1]
-            )
-            for second in segments[index + 1 :]:
-                angle_second = self._line_angle(second)
+        orthogonal_pairs = 0
+        in_frame_pairs = 0
+        supported_pairs = 0
+        for index, first in enumerate(centerlines):
+            angle_first = first[0]
+            for second in centerlines[index + 1 :]:
+                angle_second = second[0]
                 angle_distance = self._angle_distance(angle_first, angle_second)
                 orthogonal_error = abs(math.pi / 2.0 - angle_distance)
                 if orthogonal_error > tolerance:
                     continue
-                intersection = self._line_intersection(first, second)
+                orthogonal_pairs += 1
+                intersection = self._centerline_intersection(first, second)
                 if intersection is None:
                     continue
                 if not (
-                    -frame_margin <= intersection[0] < width + frame_margin
-                    and -frame_margin <= intersection[1] < height + frame_margin
+                    0.0 <= intersection[0] < width
+                    and 0.0 <= intersection[1] < height
                 ):
                     continue
+                in_frame_pairs += 1
                 if (
                     expected_center is not None
                     and maximum_center_distance is not None
@@ -878,30 +1079,51 @@ class TargetDetector:
                     > maximum_center_distance
                 ):
                     continue
-                if (
-                    self._point_to_segment_distance(intersection, first)
-                    > segment_margin
-                    or self._point_to_segment_distance(intersection, second)
-                    > segment_margin
-                ):
+
+                # At the cross junction, the boundary of one stroke disappears
+                # across the full width of the other stroke. Ring junctions can
+                # split it again. Permit a short centerline extrapolation, then
+                # let four-direction dark-pixel support prove the intersection.
+                extrapolation_margin = 2.25 * ray_length
+                first_margin = max(
+                    segment_margin, extrapolation_margin, 0.85 * first[2]
+                )
+                second_margin = max(
+                    segment_margin, extrapolation_margin, 0.85 * second[2]
+                )
+                if min(
+                    self._point_to_segment_distance(intersection, first[4]),
+                    self._point_to_segment_distance(intersection, first[5]),
+                ) > first_margin or min(
+                    self._point_to_segment_distance(intersection, second[4]),
+                    self._point_to_segment_distance(intersection, second[5]),
+                ) > second_margin:
                     continue
 
                 ray_supports = [
                     self._ray_support(
-                        binary, intersection, angle_first, ray_length, ray_band
+                        support_binary,
+                        intersection,
+                        angle_first,
+                        ray_length,
+                        ray_band,
                     ),
                     self._ray_support(
-                        binary,
+                        support_binary,
                         intersection,
                         angle_first + math.pi,
                         ray_length,
                         ray_band,
                     ),
                     self._ray_support(
-                        binary, intersection, angle_second, ray_length, ray_band
+                        support_binary,
+                        intersection,
+                        angle_second,
+                        ray_length,
+                        ray_band,
                     ),
                     self._ray_support(
-                        binary,
+                        support_binary,
                         intersection,
                         angle_second + math.pi,
                         ray_length,
@@ -911,30 +1133,47 @@ class TargetDetector:
                 support = min(ray_supports)
                 if support < min_ray_support:
                     continue
+                supported_pairs += 1
                 orthogonal_score = 1.0 - orthogonal_error / max(tolerance, 1e-6)
-                length_score = min(
-                    1.0, (length_first + math.hypot(
-                        second[2] - second[0], second[3] - second[1]
-                    )) / max(4.0 * ray_length, 1.0)
-                )
+                mean_support = float(np.mean(ray_supports))
+                centerline_score = 0.5 * (first[3] + second[3])
                 score = (
-                    0.42 * orthogonal_score
-                    + 0.42 * support
-                    + 0.16 * length_score
+                    0.26 * orthogonal_score
+                    + 0.34 * support
+                    + 0.18 * mean_support
+                    + 0.22 * centerline_score
                 )
                 candidates.append(
-                    (intersection, score, angle_first, angle_second)
+                    (
+                        intersection,
+                        score,
+                        angle_first,
+                        angle_second,
+                        0.5 * (first[2] + second[2]),
+                    )
                 )
 
         if not candidates:
+            if orthogonal_pairs == 0:
+                detail = "no_orthogonal_centerlines"
+            elif in_frame_pairs == 0:
+                detail = "centerline_intersection_out_of_frame"
+            elif supported_pairs == 0:
+                detail = "centerline_intersection_not_supported"
+            else:
+                detail = "no_supported_centerline_intersection"
             result.reason = (
-                "no_cross_near_circle_center"
+                "no_cross_near_expected_center:{}".format(detail)
                 if expected_center is not None
-                else "no_supported_orthogonal_intersection"
+                else detail
             )
             return result
 
         seed = max(candidates, key=lambda item: item[1])
+        cluster_radius = max(
+            float(config_value(self.config, "cross.intersection_cluster_px")),
+            0.35 * seed[4],
+        )
         cluster = [
             item
             for item in candidates
@@ -970,21 +1209,21 @@ class TargetDetector:
         result.center = center
         result.raw_center = center
         result.confidence = confidence
-        result.source = "orthogonal_cross"
+        result.source = "stroke_centerline_cross"
         result.reason = "ok"
         result.selected_angles = [seed[2], seed[3]]
         maximum_extent = int(math.hypot(width, height))
         result.selected_extents = []
         for angle in result.selected_angles:
             negative_extent = self._ray_extent(
-                binary,
+                support_binary,
                 center,
                 angle + math.pi,
                 ray_band,
                 maximum_extent,
             )
             positive_extent = self._ray_extent(
-                binary,
+                support_binary,
                 center,
                 angle,
                 ray_band,
@@ -1329,7 +1568,31 @@ class TargetDetector:
             raise ValueError("Input frame is empty")
 
         if self.last_mode != mode:
-            self._clear_track()
+            preserve_track = (
+                self.track_center is not None
+                and (
+                    (self.last_mode == MODE_HIGH and mode == MODE_TRANSITION)
+                    or (
+                        self.last_mode == MODE_TRANSITION
+                        and mode == MODE_LOW
+                    )
+                )
+            )
+            if not preserve_track:
+                self._clear_track()
+                self.low_search_anchor = None
+            elif mode == MODE_LOW:
+                # Mode 3 no longer trusts old ring radii, but retaining the
+                # confirmed Mode 2 center prevents acquisition on a ring
+                # crossing or unrelated right-angle structure.
+                self.track_radii = None
+                self.track_misses = 0
+                self.pending_center = None
+                self.pending_radii = None
+                self.pending_count = 0
+                self.low_search_anchor = self.track_center.copy()
+            if mode != MODE_LOW:
+                self.low_search_anchor = None
             self.transition_cross_streak = 0
             self.transition_cross_ready = False
             self.last_mode = mode
@@ -1338,11 +1601,48 @@ class TargetDetector:
         if mode == MODE_HIGH:
             result = self._detect_high_validated(gray, binary, edges)
         elif mode == MODE_LOW:
-            result = self._detect_cross(gray, binary, edges)
+            expected_center = None
+            maximum_distance = None
+            if self.track_center is not None:
+                expected_center = (
+                    float(self.track_center[0]),
+                    float(self.track_center[1]),
+                )
+                maximum_distance = float(
+                    config_value(
+                        self.config, "tracking.max_center_jump_px"
+                    )
+                )
+            elif self.low_search_anchor is not None:
+                expected_center = (
+                    float(self.low_search_anchor[0]),
+                    float(self.low_search_anchor[1]),
+                )
+                maximum_distance = 2.0 * float(
+                    config_value(
+                        self.config, "tracking.max_center_jump_px"
+                    )
+                )
+            result = self._detect_cross(
+                gray,
+                binary,
+                edges,
+                expected_center=expected_center,
+                maximum_center_distance=maximum_distance,
+            )
         else:
             result = self._detect_transition(gray, binary, edges)
         result.mode = mode
-        return self._apply_tracking(result)
+        tracked = self._apply_tracking(result)
+        if (
+            mode == MODE_LOW
+            and tracked.valid
+            and tracked.center is not None
+        ):
+            self.low_search_anchor = np.array(
+                tracked.center, dtype=np.float64
+            )
+        return tracked
 
 
 def _line_through_frame(
@@ -2170,7 +2470,11 @@ ROS_PARAMETER_PATHS = (
     "cross.min_line_length_ratio",
     "cross.max_line_gap",
     "cross.max_segments",
+    "cross.parallel_tolerance_deg",
     "cross.orthogonal_tolerance_deg",
+    "cross.min_stroke_width_px",
+    "cross.max_stroke_width_ratio",
+    "cross.max_centerlines",
     "cross.intersection_margin_px",
     "cross.intersection_cluster_px",
     "cross.ray_length_ratio",
@@ -2361,7 +2665,8 @@ def ros2_main(argv: Sequence[str]) -> int:
                 return
             if requested != self.mode_value:
                 self.mode_value = requested
-                self.detector.reset()
+                if requested == 0:
+                    self.detector.reset()
                 self.get_logger().info(
                     "Vision mode changed to {}".format(requested)
                 )

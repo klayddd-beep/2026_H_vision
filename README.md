@@ -8,9 +8,10 @@
 
 - `HIGH_TARGET`：双圆识别并使用中心十字复核，适合完整标靶可见时。
 - `TRANSITION`：十字稳定前使用双圆中心，连续确认后切换到十字；圆环出视野后继续使用已确认的十字。
-- `LOW_CROSS`：只使用正交十字交点，允许圆环部分或全部超出视野。
+- `LOW_CROSS`：先把粗笔画的两条平行边配对为中心线，再求两条近似正交中心线的交点；允许圆环部分或全部超出视野。
 - 连续多帧确认、中心/半径跳变拒绝、短时丢失保持和 EMA 平滑。
 - 只在目标有效时发布中心误差，失效时不会发布旧坐标冒充当前结果。
+- 模式只接受无人机状态机命令，不会由视觉结果自行切换。按 `1→2→3` 切换时会继承已确认中心，Mode 3 仍必须在当前帧重新确认粗十字。
 - ROS2 参数可在启动时或运行时调整，无需单独 YAML 文件。
 
 ## 文件
@@ -38,6 +39,14 @@ python demo1.py --camera 1 --config vision_config.yaml
 ```powershell
 python demo2.py --camera 1
 ```
+
+若要保存不含圆、十字和文字叠加的摄像头画面，用于离线复现：
+
+```powershell
+python demo2.py --camera 1 --record-raw captures\mode3_raw.mp4
+```
+
+录像文件只写入摄像头帧，窗口仍显示实时检测结果。`.mp4` 使用 `mp4v`；路径以 `.avi` 结尾时使用 `MJPG`。
 
 模式 3 的线段组合数量可在 Windows 上直接调整：
 
@@ -208,6 +217,10 @@ ros2 param dump /land_air_vision
 | `circle.require_cross_validation` | 1 | 高空模式是否强制十字复核 |
 | `circle.diameter_ratio_tolerance` | 0.18 | 30/50 圆径比例容差 |
 | `cross.max_segments` | 80 | 模式 2/3 参与组合的最长线段上限 |
+| `cross.parallel_tolerance_deg` | 9.0 | 同一粗笔画两条边的平行角容差 |
+| `cross.min_stroke_width_px` | 4.0 | 可配对的最小笔画像素宽度 |
+| `cross.max_stroke_width_ratio` | 0.28 | 最大笔画宽度相对短边比例 |
+| `cross.max_centerlines` | 36 | 配对后参与正交组合的中心线上限 |
 | `filter.ema_alpha` | 0.38 | 中心响应速度 |
 | `filter.radius_ema_alpha` | 0.40 | 圆半径响应速度 |
 | `tracking.acquire_frames` | 3 | 连续确认帧数 |
@@ -222,6 +235,7 @@ ros2 param set /land_air_vision filter.radius_ema_alpha 0.45
 ros2 param set /land_air_vision tracking.max_radius_change_ratio 0.25
 ros2 param set /land_air_vision circle.min_confidence 0.72
 ros2 param set /land_air_vision cross.max_segments 80
+ros2 param set /land_air_vision cross.max_stroke_width_ratio 0.28
 ```
 
 模式 3 帧率不足时，可将 `cross.max_segments` 从 `80` 降到 `60`；如果复杂背景下目标十字线段偶尔未进入候选集合，可提高到 `100`。该参数修改会立即重置跟踪器并生效，不需要重启节点。
@@ -247,7 +261,7 @@ python3 vision_target.py --ros2 --ros-args \
 4. 查看 `/land_air/vision_status`，确认连续跟踪时 `valid=1`。
 5. 平移标靶，检查 `/fine_data` 的左右、上下符号。
 6. 改变相机高度，检查圆半径响应和 `rejected_radius_jump` 日志。
-7. 切换模式 `3`，遮挡或移出圆环，确认黄色十字仍被标出。
+7. 按无人机任务顺序切换 `1→2→3`，遮挡或移出圆环，确认黄色十字仍被标出；十字交点移出画面后应立即成为无效状态。
 8. 最后再接入飞控闭环；目标无效时控制端必须停止使用旧误差。
 
 ## 与 Demo 总体框架的接口对应
