@@ -1,0 +1,248 @@
+# 2026 H Vision - Orange Pi 5 Max ROS2 Target Detector
+
+面向香橙派 5 Max 的单文件 ROS2 视觉节点。通过 USB UVC 摄像头识别两个同心圆环和中心十字，为无人机跟踪、抛投及动态着陆提供图像中心误差。
+
+节点默认使用 V4L2、640x480、30 FPS 和 MJPG，开启检测画面窗口。窗口只显示摄像头原图、检测圆环、检测十字、图像中心、目标中心和运行状态，不显示二值图、边缘图或调参面板。
+
+## 功能
+
+- `HIGH_TARGET`：双圆识别并使用中心十字复核，适合完整标靶可见时。
+- `TRANSITION`：双圆与十字连续稳定确认，适合下降切换阶段。
+- `LOW_CROSS`：只使用正交十字交点，允许圆环部分或全部超出视野。
+- 连续多帧确认、中心/半径跳变拒绝、短时丢失保持和 EMA 平滑。
+- 只在目标有效时发布中心误差，失效时不会发布旧坐标冒充当前结果。
+- ROS2 参数可在启动时或运行时调整，无需单独 YAML 文件。
+
+## 文件
+
+```text
+vision_target.py    单文件视觉算法、V4L2 采集、ROS2 节点和可选画面显示
+README.md           部署、接口和调试说明
+```
+
+## 环境要求
+
+- Orange Pi 5 Max
+- Ubuntu 22.04/24.04 或其他已正确安装 ROS2 的 Linux 系统
+- ROS2 Humble/Jazzy 使用的 `rclpy`
+- Python 3
+- OpenCV 4
+- NumPy
+- `std_msgs`
+- USB UVC 免驱摄像头
+
+若系统已安装 ROS2，可补齐依赖：
+
+```bash
+sudo apt update
+sudo apt install -y python3-opencv python3-numpy v4l-utils \
+  ros-${ROS_DISTRO}-rclpy ros-${ROS_DISTRO}-std-msgs
+```
+
+确认用户具有摄像头权限：
+
+```bash
+sudo usermod -aG video "$USER"
+```
+
+重新登录后检查摄像头：
+
+```bash
+v4l2-ctl --list-devices
+v4l2-ctl -d /dev/video0 --list-formats-ext
+```
+
+## 运行
+
+先加载 ROS2 环境：
+
+```bash
+source /opt/ros/${ROS_DISTRO}/setup.bash
+```
+
+直接启动单文件节点：
+
+```bash
+python3 vision_target.py --ros2
+```
+
+指定摄像头和画面显示：
+
+```bash
+python3 vision_target.py --ros2 --ros-args \
+  -p camera.index:=0 \
+  -p camera.width:=640 \
+  -p camera.height:=480 \
+  -p camera.fps:=30 \
+  -p show_dashboard:=true
+```
+
+默认会打开 `UAV Target Vision - ROS2` 窗口。按 `Q` 或 `Esc` 关闭节点。
+
+纯后台或没有桌面环境时必须关闭窗口：
+
+```bash
+python3 vision_target.py --ros2 --ros-args -p show_dashboard:=false
+```
+
+## ROS2 接口
+
+### 识别模式输入
+
+```text
+/land_air/vision_mode    std_msgs/msg/UInt8
+```
+
+| 值 | 模式 | 用途 |
+|---:|---|---|
+| 0 | OFF | 停止识别和误差发布 |
+| 1 | HIGH_TARGET | 完整双圆 + 十字复核 |
+| 2 | TRANSITION | 双圆向低空十字的稳定过渡 |
+| 3 | LOW_CROSS | 低空十字交点 |
+
+切换示例：
+
+```bash
+ros2 topic pub --once /land_air/vision_mode \
+  std_msgs/msg/UInt8 "{data: 1}"
+```
+
+### 中心误差输出
+
+```text
+/fine_data    std_msgs/msg/Int32MultiArray
+[dx_px, dy_px]
+```
+
+- `dx_px > 0`：目标位于画面右侧。
+- `dy_px > 0`：目标位于画面下侧。
+- `[0, 0]`：目标位于图像中心，不表示目标丢失。
+- 目标无效时停止发布 `/fine_data`。
+
+查看输出：
+
+```bash
+ros2 topic echo /fine_data
+```
+
+### 视觉状态输出
+
+```text
+/land_air/vision_status    std_msgs/msg/Int32MultiArray
+[mode, valid, confidence_milli]
+```
+
+- `mode`：当前 0-3 模式。
+- `valid`：`1` 有效，`0` 无效。
+- `confidence_milli`：置信度乘以 1000，例如 `850` 表示 `0.850`。
+
+```bash
+ros2 topic echo /land_air/vision_status
+```
+
+三个话题名称均可通过参数 `mode_topic`、`fine_topic`、`status_topic` 修改。
+
+## 关键参数
+
+查看全部参数：
+
+```bash
+ros2 param list /land_air_vision
+ros2 param dump /land_air_vision
+```
+
+| 参数 | 默认值 | 含义 |
+|---|---:|---|
+| `camera.index` | 0 | `/dev/videoN` 中的 N |
+| `camera.width` | 640 | 采集宽度 |
+| `camera.height` | 480 | 采集高度 |
+| `camera.fps` | 30 | 采集和定时器目标帧率 |
+| `camera.fourcc` | MJPG | USB 摄像头压缩格式 |
+| `opencv_threads` | 4 | OpenCV CPU 线程数 |
+| `show_dashboard` | true | 是否显示检测画面 |
+| `initial_mode` | 1 | 启动识别模式 |
+| `circle.min_confidence` | 0.70 | 双圆最低置信度 |
+| `circle.require_cross_validation` | 1 | 高空模式是否强制十字复核 |
+| `circle.diameter_ratio_tolerance` | 0.18 | 30/50 圆径比例容差 |
+| `filter.ema_alpha` | 0.38 | 中心响应速度 |
+| `filter.radius_ema_alpha` | 0.40 | 圆半径响应速度 |
+| `tracking.acquire_frames` | 3 | 连续确认帧数 |
+| `tracking.max_missed_frames` | 3 | 短时丢失保持帧数 |
+| `tracking.max_radius_change_ratio` | 0.22 | 单次半径变化门限 |
+| `tracking.max_center_jump_px` | 45.0 | 小目标时中心变化门限 |
+
+运行时调参示例：
+
+```bash
+ros2 param set /land_air_vision filter.radius_ema_alpha 0.45
+ros2 param set /land_air_vision tracking.max_radius_change_ratio 0.25
+ros2 param set /land_air_vision circle.min_confidence 0.72
+```
+
+运行时参数只保留到本次进程退出。需要永久保存时，可使用：
+
+```bash
+ros2 param dump /land_air_vision > vision_params.yaml
+```
+
+下次启动：
+
+```bash
+python3 vision_target.py --ros2 --ros-args \
+  --params-file vision_params.yaml
+```
+
+## 上机调试顺序
+
+1. 使用 `v4l2-ctl` 确认 USB 摄像头编号、分辨率、帧率和 MJPG 支持。
+2. 启动节点并确认画面窗口能实时显示。
+3. 发布模式 `1`，完整展示标靶，确认蓝色圆、黄色十字和绿色中心稳定。
+4. 查看 `/land_air/vision_status`，确认连续跟踪时 `valid=1`。
+5. 平移标靶，检查 `/fine_data` 的左右、上下符号。
+6. 改变相机高度，检查圆半径响应和 `rejected_radius_jump` 日志。
+7. 切换模式 `3`，遮挡或移出圆环，确认黄色十字仍被标出。
+8. 最后再接入飞控闭环；目标无效时控制端必须停止使用旧误差。
+
+## 常见问题
+
+### 无法打开摄像头
+
+```bash
+ls -l /dev/video*
+groups
+fuser /dev/video0
+```
+
+确认设备存在、用户属于 `video` 组，并且摄像头没有被其他程序占用。
+
+### 摄像头帧率低
+
+确认摄像头支持 MJPG：
+
+```bash
+v4l2-ctl -d /dev/video0 --list-formats-ext
+```
+
+必要时降低到 640x480，并保持 `camera.fourcc:=MJPG`。
+
+### 无桌面环境启动失败
+
+关闭画面窗口：
+
+```bash
+python3 vision_target.py --ros2 --ros-args -p show_dashboard:=false
+```
+
+### 能看到目标但没有 `/fine_data`
+
+查看状态和日志：
+
+```bash
+ros2 topic echo /land_air/vision_status
+```
+
+只有 `TRACKING + valid=1` 才会发布 `/fine_data`。`ACQUIRING`、`HOLD`、`LOST` 均不会输出旧坐标。
+
+## 安全说明
+
+本节点只提供图像误差，不负责起飞、下降、急停或任务状态决策。首次联调应拆除桨叶或将飞控输出置于安全状态，确认模式切换、误差符号、丢失处理和延迟均正确后再进行受控飞行测试。
