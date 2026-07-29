@@ -18,24 +18,15 @@ import cv2
 
 from vision_target import (
     Detection,
-    MODE_HIGH,
-    MODE_LOW,
-    MODE_TRANSITION,
+    MODE_VALUE_TO_NAME,
     TargetDetector,
     config_value,
+    detect_commanded_frame,
     draw_overlay,
     embedded_config,
     set_config_value,
     validate_config,
 )
-
-
-MODE_NAMES = {
-    0: "OFF",
-    1: MODE_HIGH,
-    2: MODE_TRANSITION,
-    3: MODE_LOW,
-}
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
@@ -157,7 +148,7 @@ class RosEquivalentLogger:
                 int(round(max(0.0, min(1.0, result.confidence)) * 1000.0)),
             ],
             "fine_data": fine_data,
-            "mode_name": MODE_NAMES[mode_value],
+            "mode_name": MODE_VALUE_TO_NAME[mode_value],
             "track_state": result.track_state,
             "source": result.source,
             "reason": result.reason,
@@ -166,15 +157,6 @@ class RosEquivalentLogger:
         print(json.dumps(payload, ensure_ascii=False), flush=True)
         self.last_state = state
         self.last_time = now
-
-
-def off_result() -> Detection:
-    return Detection(
-        mode="OFF",
-        valid=False,
-        reason="vision_off",
-        track_state="OFF",
-    )
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -296,10 +278,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     )
                 raw_writer.write(frame)
 
-            if mode_value == 0:
-                result = off_result()
-            else:
-                result = detector.detect(frame, MODE_NAMES[mode_value])
+            result = detect_commanded_frame(
+                detector, frame, mode_value
+            )
 
             instantaneous_fps = 1.0 / max(
                 time.perf_counter() - started,
@@ -333,7 +314,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         print(
                             "Mode command: {} {}".format(
                                 mode_value,
-                                MODE_NAMES[mode_value],
+                                MODE_VALUE_TO_NAME[mode_value],
                             ),
                             flush=True,
                         )

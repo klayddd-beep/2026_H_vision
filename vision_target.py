@@ -24,6 +24,12 @@ MODE_HIGH = "HIGH_TARGET"
 MODE_TRANSITION = "TRANSITION"
 MODE_LOW = "LOW_CROSS"
 MODES = (MODE_HIGH, MODE_TRANSITION, MODE_LOW)
+MODE_VALUE_TO_NAME = {
+    0: "OFF",
+    1: MODE_HIGH,
+    2: MODE_TRANSITION,
+    3: MODE_LOW,
+}
 
 
 def embedded_config() -> Dict[str, Any]:
@@ -2110,6 +2116,24 @@ class TargetDetector:
         return tracked
 
 
+def detect_commanded_frame(
+    detector: TargetDetector,
+    frame: np.ndarray,
+    mode_value: int,
+) -> Detection:
+    """Shared 0/1/2/3 dispatch used by Windows Demo 2 and Orange Pi ROS2."""
+    if mode_value not in MODE_VALUE_TO_NAME:
+        raise ValueError("Unknown commanded vision mode: {}".format(mode_value))
+    if mode_value == 0:
+        return Detection(
+            mode="OFF",
+            valid=False,
+            reason="vision_off",
+            track_state="OFF",
+        )
+    return detector.detect(frame, MODE_VALUE_TO_NAME[mode_value])
+
+
 def _line_through_frame(
     center: Tuple[float, float], angle: float, width: int, height: int
 ) -> Tuple[Tuple[int, int], Tuple[int, int]]:
@@ -3060,14 +3084,20 @@ def ros2_main(argv: Sequence[str]) -> int:
             )
             self.timer = self.create_timer(timer_period, self._frame_callback)
             self.get_logger().info(
-                "Vision ready: camera={} {}x{}@{} mode={} dashboard={}".format(
+                "Vision ready: camera={} {}x{}@{} mode={}({}) "
+                "dashboard={}".format(
                     int(config_value(self.config, "camera.index")),
                     int(config_value(self.config, "camera.width")),
                     int(config_value(self.config, "camera.height")),
                     int(config_value(self.config, "camera.fps")),
                     self.mode_value,
+                    MODE_VALUE_TO_NAME[self.mode_value],
                     self.show_dashboard,
                 )
+            )
+            self.get_logger().info(
+                "Commanded stages: 1=outer+inner+cross, "
+                "2=inner+cross, 3=cross-only"
             )
 
         def _set_dashboard_visible(self, visible: bool) -> None:
@@ -3138,7 +3168,9 @@ def ros2_main(argv: Sequence[str]) -> int:
                 if requested == 0:
                     self.detector.reset()
                 self.get_logger().info(
-                    "Vision mode changed to {}".format(requested)
+                    "Vision mode changed to {} ({})".format(
+                        requested, MODE_VALUE_TO_NAME[requested]
+                    )
                 )
 
         def _parameter_callback(self, parameters: Sequence[Any]) -> Any:
@@ -3250,20 +3282,9 @@ def ros2_main(argv: Sequence[str]) -> int:
                 return
             self.read_failures = 0
 
-            if self.mode_value == 0:
-                result = Detection(
-                    mode="OFF",
-                    valid=False,
-                    reason="vision_off",
-                    track_state="OFF",
-                )
-            else:
-                mode = {
-                    1: MODE_HIGH,
-                    2: MODE_TRANSITION,
-                    3: MODE_LOW,
-                }[self.mode_value]
-                result = self.detector.detect(frame, mode)
+            result = detect_commanded_frame(
+                self.detector, frame, self.mode_value
+            )
 
             processing_fps = 1.0 / max(
                 time.perf_counter() - started, 1e-6

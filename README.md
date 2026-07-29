@@ -72,6 +72,33 @@ python demo2.py --camera 1 --max-segments 80
 `/land_air/vision_status`；`fine_data` 对应 `/fine_data`。无效状态下
 `fine_data` 显示为 `null`，表示香橙派节点不会发布旧误差。
 
+## Demo 2 与香橙派 ROS2 的对应关系
+
+`demo2.py` 不是另一套简化算法。它和香橙派入口
+`python3 vision_target.py --ros2` 共同调用 `vision_target.py` 中的：
+
+- 同一份 `embedded_config()` 默认参数；
+- 同一个 `TargetDetector`；
+- 同一个 `detect_commanded_frame()` 模式分派；
+- 同一套 `1→2→3` 跟踪交接、有效性和失效处理；
+- 同一个单画面 `draw_overlay()` 显示。
+
+两端只替换操作系统和通信接口：
+
+| 功能 | Windows Demo 2 | Orange Pi 5 Max ROS2 |
+|---|---|---|
+| USB 摄像头 | DirectShow，通常 `--camera 1` | V4L2，使用实际 `/dev/videoN` 的 N |
+| 模式命令 | 键盘 `0/1/2/3` | `/land_air/vision_mode`，`UInt8` |
+| 有效误差 | 终端 JSON `fine_data` | `/fine_data`，`Int32MultiArray` |
+| 识别状态 | 终端 JSON `vision_status` | `/land_air/vision_status` |
+| 调试画面 | 单个处理后画面 | 同一个单处理画面，`show_dashboard:=true` |
+| 原始录像 | 可选 `--record-raw`，仅用于 Windows 采样 | 不参与飞行逻辑，按需在上机调试时另行采集 |
+
+因此以后调整 Mode 1/2/3 检测核心时，不需要再复制一份到香橙派。
+Windows 验证通过的逻辑会直接进入 ROS2 节点。需要注意：Windows 的
+`camera 1` 不代表 Linux 一定是 `/dev/video1`，香橙派必须以
+`v4l2-ctl --list-devices` 的枚举结果为准。
+
 ## 环境要求
 
 - Orange Pi 5 Max
@@ -106,6 +133,14 @@ v4l2-ctl -d /dev/video0 --list-formats-ext
 
 ## 运行
 
+首次下载或更新仓库：
+
+```bash
+git clone https://github.com/klayddd-beep/2026_H_vision.git
+cd 2026_H_vision
+git pull origin main
+```
+
 先加载 ROS2 环境：
 
 ```bash
@@ -119,6 +154,17 @@ python3 vision_target.py --ros2
 ```
 
 节点安全地从 `OFF` 模式启动，不会在控制端尚未指定视觉阶段时发布误差。启动后由无人机控制节点发布 `/land_air/vision_mode`。
+
+香橙派中的阶段逻辑与 Demo 2 完全相同：
+
+```text
+0 = OFF
+1 = 外圆外沿 + 内圆外沿 + 十字
+2 = 内圆外沿 + 十字（外圆允许出界）
+3 = 仅十字（两个圆都允许出界）
+```
+
+视觉节点不会根据画面自行改变 `1/2/3`，只能由无人机状态机发送模式。
 
 指定摄像头和画面显示：
 
