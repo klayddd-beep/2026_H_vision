@@ -1,7 +1,7 @@
 %YAML:1.0
 ---
 camera:
-  index: 0
+  index: 1
   width: 640
   height: 480
   fps: 30
@@ -43,6 +43,7 @@ cross:
   hough_threshold: 34
   min_line_length_ratio: 0.09
   max_line_gap: 18
+  max_segments: 80
   orthogonal_tolerance_deg: 14.0
   intersection_margin_px: 30.0
   intersection_cluster_px: 22.0

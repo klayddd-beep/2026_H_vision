@@ -43,10 +43,19 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
             "Run the Orange Pi vision-node logic on Windows with a USB camera"
         )
     )
-    parser.add_argument("--camera", type=int, default=0, help="USB camera index")
+    parser.add_argument("--camera", type=int, default=1, help="USB camera index")
     parser.add_argument("--width", type=int, default=640, help="Capture width")
     parser.add_argument("--height", type=int, default=480, help="Capture height")
     parser.add_argument("--fps", type=int, default=30, help="Requested camera FPS")
+    parser.add_argument(
+        "--max-segments",
+        type=int,
+        default=80,
+        help=(
+            "Maximum Hough line segments used by cross detection; "
+            "lower is faster"
+        ),
+    )
     parser.add_argument(
         "--mode",
         type=int,
@@ -165,6 +174,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     set_config_value(config, "camera.height", args.height)
     set_config_value(config, "camera.fps", args.fps)
     set_config_value(config, "camera.backend", "dshow")
+    set_config_value(
+        config,
+        "cross.max_segments",
+        max(2, args.max_segments),
+    )
     validate_config(config)
     cv2.setNumThreads(4)
 

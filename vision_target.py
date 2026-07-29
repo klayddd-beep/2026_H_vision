@@ -71,6 +71,7 @@ def embedded_config() -> Dict[str, Any]:
             "hough_threshold": 34,
             "min_line_length_ratio": 0.09,
             "max_line_gap": 18,
+            "max_segments": 80,
             "orthogonal_tolerance_deg": 14.0,
             "intersection_margin_px": 30.0,
             "intersection_cluster_px": 22.0,
@@ -176,6 +177,7 @@ def validate_config(config: Dict[str, Any]) -> None:
         "cross.hough_threshold",
         "cross.min_line_length_ratio",
         "cross.max_line_gap",
+        "cross.max_segments",
         "cross.orthogonal_tolerance_deg",
         "cross.intersection_margin_px",
         "cross.intersection_cluster_px",
@@ -702,21 +704,33 @@ class TargetDetector:
         band: int,
     ) -> float:
         height, width = binary.shape[:2]
-        values: List[float] = []
+        distances = np.linspace(3.0, float(length), max(length, 2))
+        offsets = np.arange(-band, band + 1, dtype=np.float64)
         perpendicular_x = -math.sin(angle)
         perpendicular_y = math.cos(angle)
-        for distance in np.linspace(3.0, float(length), max(length, 2)):
-            x = center[0] + math.cos(angle) * distance
-            y = center[1] + math.sin(angle) * distance
-            samples: List[int] = []
-            for offset in range(-band, band + 1):
-                sx = int(round(x + perpendicular_x * offset))
-                sy = int(round(y + perpendicular_y * offset))
-                if 0 <= sx < width and 0 <= sy < height:
-                    samples.append(int(binary[sy, sx]))
-            if samples:
-                values.append(1.0 if max(samples) > 0 else 0.0)
-        return float(np.mean(values)) if values else 0.0
+        sample_x = np.rint(
+            center[0]
+            + math.cos(angle) * distances[:, np.newaxis]
+            + perpendicular_x * offsets[np.newaxis, :]
+        ).astype(np.int32)
+        sample_y = np.rint(
+            center[1]
+            + math.sin(angle) * distances[:, np.newaxis]
+            + perpendicular_y * offsets[np.newaxis, :]
+        ).astype(np.int32)
+        valid = (
+            (sample_x >= 0)
+            & (sample_x < width)
+            & (sample_y >= 0)
+            & (sample_y < height)
+        )
+        rows_in_frame = np.any(valid, axis=1)
+        if not np.any(rows_in_frame):
+            return 0.0
+        clipped_x = np.clip(sample_x, 0, width - 1)
+        clipped_y = np.clip(sample_y, 0, height - 1)
+        supported = valid & (binary[clipped_y, clipped_x] > 0)
+        return float(np.mean(np.any(supported, axis=1)[rows_in_frame]))
 
     @staticmethod
     def _ray_extent(
@@ -793,6 +807,18 @@ class TargetDetector:
         segments = [
             tuple(int(value) for value in line[0]) for line in raw_lines
         ]
+        maximum_segments = max(
+            2, int(config_value(self.config, "cross.max_segments"))
+        )
+        if len(segments) > maximum_segments:
+            segments = sorted(
+                segments,
+                key=lambda segment: (
+                    (segment[2] - segment[0]) ** 2
+                    + (segment[3] - segment[1]) ** 2
+                ),
+                reverse=True,
+            )[:maximum_segments]
         result.segments = segments
         if len(segments) < 2:
             result.reason = "fewer_than_two_line_segments"
@@ -2143,6 +2169,7 @@ ROS_PARAMETER_PATHS = (
     "cross.hough_threshold",
     "cross.min_line_length_ratio",
     "cross.max_line_gap",
+    "cross.max_segments",
     "cross.orthogonal_tolerance_deg",
     "cross.intersection_margin_px",
     "cross.intersection_cluster_px",

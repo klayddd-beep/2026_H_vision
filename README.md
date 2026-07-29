@@ -30,14 +30,22 @@ README.md           部署、接口和调试说明
 原 Windows 四宫格调参版本现在使用：
 
 ```powershell
-python demo1.py --camera 0 --config vision_config.yaml
+python demo1.py --camera 1 --config vision_config.yaml
 ```
 
 香橙派运行逻辑的 Windows 验证版本使用：
 
 ```powershell
-python demo2.py --camera 0
+python demo2.py --camera 1
 ```
+
+模式 3 的线段组合数量可在 Windows 上直接调整：
+
+```powershell
+python demo2.py --camera 1 --max-segments 80
+```
+
+`max-segments` 越低速度越快，但过低可能在复杂背景中同时删掉目标十字线段。建议先使用 `80`；需要更高速度时试 `60`，目标线段偶尔缺失时改为 `100`。
 
 `demo2.py` 默认从 `OFF` 启动，窗口只显示最终选中的圆、十字、目标中心和状态。按键与 ROS2 模式值完全对应：
 
@@ -199,6 +207,7 @@ ros2 param dump /land_air_vision
 | `circle.min_confidence` | 0.70 | 双圆最低置信度 |
 | `circle.require_cross_validation` | 1 | 高空模式是否强制十字复核 |
 | `circle.diameter_ratio_tolerance` | 0.18 | 30/50 圆径比例容差 |
+| `cross.max_segments` | 80 | 模式 2/3 参与组合的最长线段上限 |
 | `filter.ema_alpha` | 0.38 | 中心响应速度 |
 | `filter.radius_ema_alpha` | 0.40 | 圆半径响应速度 |
 | `tracking.acquire_frames` | 3 | 连续确认帧数 |
@@ -212,7 +221,10 @@ ros2 param dump /land_air_vision
 ros2 param set /land_air_vision filter.radius_ema_alpha 0.45
 ros2 param set /land_air_vision tracking.max_radius_change_ratio 0.25
 ros2 param set /land_air_vision circle.min_confidence 0.72
+ros2 param set /land_air_vision cross.max_segments 80
 ```
+
+模式 3 帧率不足时，可将 `cross.max_segments` 从 `80` 降到 `60`；如果复杂背景下目标十字线段偶尔未进入候选集合，可提高到 `100`。该参数修改会立即重置跟踪器并生效，不需要重启节点。
 
 运行时参数只保留到本次进程退出。需要永久保存时，可使用：
 
