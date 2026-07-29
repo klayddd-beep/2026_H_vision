@@ -972,26 +972,112 @@ class TargetDetector:
     def _detect_transition(
         self, gray: np.ndarray, binary: np.ndarray, edges: np.ndarray
     ) -> Detection:
-        result = self._detect_high_validated(gray, binary, edges)
-        result.mode = MODE_TRANSITION
-        if result.valid:
-            self.transition_cross_streak += 1
-            required = int(
-                config_value(self.config, "transition.cross_stable_frames")
+        circle = self._detect_circles(gray, binary, edges)
+        circle.mode = MODE_TRANSITION
+
+        expected_center: Optional[Tuple[float, float]] = None
+        maximum_distance: Optional[float] = None
+        if circle.valid and circle.center is not None and circle.circles:
+            expected_center = circle.center
+            outer_radius = max(radius for _, radius in circle.circles)
+            maximum_distance = max(
+                float(
+                    config_value(
+                        self.config,
+                        "circle.cross_validation_min_distance_px",
+                    )
+                ),
+                outer_radius
+                * float(
+                    config_value(
+                        self.config,
+                        "circle.cross_validation_distance_outer_radius_ratio",
+                    )
+                ),
             )
-            if self.transition_cross_streak < required:
-                result.valid = False
-                result.center = None
-                result.source = "none"
-                result.reason = "transition_stabilizing_{}_of_{}".format(
+        elif self.transition_cross_ready and self.track_center is not None:
+            # Once rings and cross have agreed for several frames, continue
+            # tracking the cross when descent pushes the rings out of view.
+            expected_center = (
+                float(self.track_center[0]),
+                float(self.track_center[1]),
+            )
+            tracked_outer_radius = (
+                float(self.track_radii[0])
+                if self.track_radii is not None
+                else 0.0
+            )
+            maximum_distance = max(
+                float(config_value(self.config, "tracking.max_center_jump_px")),
+                tracked_outer_radius
+                * float(
+                    config_value(
+                        self.config,
+                        "tracking.max_center_jump_outer_radius_ratio",
+                    )
+                ),
+            )
+
+        cross = self._detect_cross(
+            gray,
+            binary,
+            edges,
+            expected_center=expected_center,
+            maximum_center_distance=maximum_distance,
+        )
+        required = max(
+            1,
+            int(config_value(self.config, "transition.cross_stable_frames")),
+        )
+
+        rings_and_cross_agree = (
+            circle.valid
+            and circle.center is not None
+            and cross.valid
+            and cross.center is not None
+        )
+        if rings_and_cross_agree:
+            self.transition_cross_streak += 1
+            if self.transition_cross_streak >= required:
+                self.transition_cross_ready = True
+        elif not self.transition_cross_ready:
+            self.transition_cross_streak = 0
+
+        if self.transition_cross_ready and cross.valid and cross.center is not None:
+            cross.mode = MODE_TRANSITION
+            cross.circles = circle.circles
+            if circle.valid:
+                cross.confidence = min(circle.confidence, cross.confidence)
+                cross.source = "transition_rings_plus_cross"
+            else:
+                cross.source = "transition_cross_only"
+            cross.reason = "ok"
+            return cross
+
+        if circle.valid and circle.center is not None:
+            # The framework requires the circle center to remain usable while
+            # the cross is still acquiring or temporarily unavailable.
+            circle.segments = cross.segments
+            circle.selected_angles = cross.selected_angles
+            circle.selected_extents = cross.selected_extents
+            circle.source = "transition_circle_fallback"
+            if cross.valid:
+                circle.reason = "cross_stabilizing_{}_of_{}".format(
                     self.transition_cross_streak, required
                 )
             else:
-                result.source = "transition_rings_plus_cross"
-                result.reason = "ok"
-        else:
-            self.transition_cross_streak = 0
-        return result
+                circle.reason = "cross_unavailable:{}".format(cross.reason)
+            return circle
+
+        cross.mode = MODE_TRANSITION
+        cross.valid = False
+        cross.center = None
+        cross.source = "none"
+        cross.reason = "rings_unavailable_and_cross_not_ready:{}|{}".format(
+            circle.reason,
+            cross.reason,
+        )
+        return cross
 
     @staticmethod
     def _result_radii(result: Detection) -> Optional[np.ndarray]:
@@ -1249,6 +1335,7 @@ def draw_overlay(
     result: Detection,
     fps: float,
     control_hint: str = "Sliders: mode/tuning   Keys: R reload  Q quit",
+    draw_candidate_segments: bool = True,
 ) -> np.ndarray:
     overlay = frame.copy()
     height, width = overlay.shape[:2]
@@ -1273,15 +1360,16 @@ def draw_overlay(
             cv2.LINE_AA,
         )
 
-    for segment in result.segments:
-        cv2.line(
-            overlay,
-            (segment[0], segment[1]),
-            (segment[2], segment[3]),
-            (80, 80, 80),
-            1,
-            cv2.LINE_AA,
-        )
+    if draw_candidate_segments:
+        for segment in result.segments:
+            cv2.line(
+                overlay,
+                (segment[0], segment[1]),
+                (segment[2], segment[3]),
+                (80, 80, 80),
+                1,
+                cv2.LINE_AA,
+            )
 
     if result.raw_center is not None:
         cv2.circle(
@@ -2123,9 +2211,9 @@ def ros2_main(argv: Sequence[str]) -> int:
             cv2.setNumThreads(self.opencv_threads)
 
             initial_mode = int(
-                self.declare_parameter("initial_mode", 1).value
+                self.declare_parameter("initial_mode", 0).value
             )
-            self.mode_value = initial_mode if initial_mode in (0, 1, 2, 3) else 1
+            self.mode_value = initial_mode if initial_mode in (0, 1, 2, 3) else 0
             self.mode_topic = str(
                 self.declare_parameter(
                     "mode_topic", "/land_air/vision_mode"
@@ -2393,6 +2481,7 @@ def ros2_main(argv: Sequence[str]) -> int:
                     result,
                     processing_fps,
                     "ROS2 mode topic: /land_air/vision_mode   Q/Esc quit",
+                    draw_candidate_segments=False,
                 )
                 cv2.imshow(self.window_name, annotated)
                 key = cv2.waitKey(1) & 0xFF

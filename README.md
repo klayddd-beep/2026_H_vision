@@ -2,12 +2,12 @@
 
 面向香橙派 5 Max 的单文件 ROS2 视觉节点。通过 USB UVC 摄像头识别两个同心圆环和中心十字，为无人机跟踪、抛投及动态着陆提供图像中心误差。
 
-节点默认使用 V4L2、640x480、30 FPS 和 MJPG，开启检测画面窗口。窗口只显示摄像头原图、检测圆环、检测十字、图像中心、目标中心和运行状态，不显示二值图、边缘图或调参面板。
+节点默认使用 V4L2、640x480、30 FPS 和 MJPG，开启检测画面窗口。窗口只显示摄像头原图、最终选中的圆环与十字、图像中心、目标中心和运行状态，不显示候选线段、二值图、边缘图或调参面板。
 
 ## 功能
 
 - `HIGH_TARGET`：双圆识别并使用中心十字复核，适合完整标靶可见时。
-- `TRANSITION`：双圆与十字连续稳定确认，适合下降切换阶段。
+- `TRANSITION`：十字稳定前使用双圆中心，连续确认后切换到十字；圆环出视野后继续使用已确认的十字。
 - `LOW_CROSS`：只使用正交十字交点，允许圆环部分或全部超出视野。
 - 连续多帧确认、中心/半径跳变拒绝、短时丢失保持和 EMA 平滑。
 - 只在目标有效时发布中心误差，失效时不会发布旧坐标冒充当前结果。
@@ -66,6 +66,8 @@ source /opt/ros/${ROS_DISTRO}/setup.bash
 python3 vision_target.py --ros2
 ```
 
+节点安全地从 `OFF` 模式启动，不会在控制端尚未指定视觉阶段时发布误差。启动后由无人机控制节点发布 `/land_air/vision_mode`。
+
 指定摄像头和画面显示：
 
 ```bash
@@ -97,7 +99,7 @@ python3 vision_target.py --ros2 --ros-args -p show_dashboard:=false
 |---:|---|---|
 | 0 | OFF | 停止识别和误差发布 |
 | 1 | HIGH_TARGET | 完整双圆 + 十字复核 |
-| 2 | TRANSITION | 双圆向低空十字的稳定过渡 |
+| 2 | TRANSITION | 十字未稳定时用圆心，稳定后切到十字 |
 | 3 | LOW_CROSS | 低空十字交点 |
 
 切换示例：
@@ -160,7 +162,7 @@ ros2 param dump /land_air_vision
 | `camera.fourcc` | MJPG | USB 摄像头压缩格式 |
 | `opencv_threads` | 4 | OpenCV CPU 线程数 |
 | `show_dashboard` | true | 是否显示检测画面 |
-| `initial_mode` | 1 | 启动识别模式 |
+| `initial_mode` | 0 | 启动识别模式；默认 OFF，等待控制端指令 |
 | `circle.min_confidence` | 0.70 | 双圆最低置信度 |
 | `circle.require_cross_validation` | 1 | 高空模式是否强制十字复核 |
 | `circle.diameter_ratio_tolerance` | 0.18 | 30/50 圆径比例容差 |
@@ -202,6 +204,17 @@ python3 vision_target.py --ros2 --ros-args \
 6. 改变相机高度，检查圆半径响应和 `rejected_radius_jump` 日志。
 7. 切换模式 `3`，遮挡或移出圆环，确认黄色十字仍被标出。
 8. 最后再接入飞控闭环；目标无效时控制端必须停止使用旧误差。
+
+## 与 Demo 总体框架的接口对应
+
+本节点只承担视觉模块职责，不决定起飞、伴飞、下降、投放或任务状态：
+
+- 接收 `/land_air/vision_mode` 的 `0/1/2/3` 分段视觉命令。
+- 只在当前帧目标有效时向 `/fine_data` 发布 `[dx_px, dy_px]`。
+- 无效、获取中、短时保持和丢失状态均停止发布误差，不用历史中心冒充当前结果。
+- 向 `/land_air/vision_status` 发布显示和记录状态，不直接参与飞控闭环。
+- 高空使用双圆并以十字复核；过渡阶段先用圆心，十字连续稳定后切换；低空使用正交十字交点。
+- 所有识别、滤波和跳变门限均作为 ROS2 参数集中配置，没有散落在任务状态逻辑中。
 
 ## 常见问题
 
