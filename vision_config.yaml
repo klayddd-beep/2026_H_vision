@@ -1,0 +1,77 @@
+%YAML:1.0
+---
+camera:
+  index: 0
+  width: 640
+  height: 480
+  fps: 30
+  backend: "dshow"
+
+preprocess:
+  clahe_clip_limit: 2.0
+  clahe_grid_size: 8
+  blur_kernel: 5
+  adaptive_block_size: 41
+  adaptive_c: 7.0
+  morph_kernel: 3
+  canny_low: 55
+  canny_high: 150
+
+circle:
+  min_radius_ratio: 0.045
+  max_radius_ratio: 0.46
+  expected_diameter_ratio: 0.60
+  diameter_ratio_tolerance: 0.18
+  max_concentricity_ratio: 0.14
+  # Contour/ellipse detection is much faster and rejects clutter better.
+  # Set to 1 only if real target footage shows that ellipse fitting is insufficient.
+  enable_hough: 0
+  hough_dp: 1.2
+  hough_min_distance_ratio: 0.08
+  hough_param1: 120.0
+  hough_param2: 26.0
+  min_ellipse_axis_ratio: 0.62
+  min_contour_points: 24
+  min_contour_circularity: 0.42
+  min_edge_support: 0.30
+  min_confidence: 0.70
+  require_cross_validation: 1
+  cross_validation_distance_outer_radius_ratio: 0.20
+  cross_validation_min_distance_px: 14.0
+
+cross:
+  hough_threshold: 34
+  min_line_length_ratio: 0.09
+  max_line_gap: 18
+  orthogonal_tolerance_deg: 14.0
+  intersection_margin_px: 30.0
+  intersection_cluster_px: 22.0
+  ray_length_ratio: 0.08
+  ray_band_px: 3
+  min_ray_support: 0.58
+  min_confidence: 0.52
+
+transition:
+  center_agreement_px: 14.0
+  center_agreement_outer_radius_ratio: 0.10
+  cross_stable_frames: 5
+
+filter:
+  ema_alpha: 0.38
+  radius_ema_alpha: 0.40
+
+tracking:
+  acquire_frames: 3
+  max_missed_frames: 3
+  max_center_jump_outer_radius_ratio: 0.30
+  max_center_jump_px: 45.0
+  max_radius_change_ratio: 0.22
+  pending_center_tolerance_outer_radius_ratio: 0.22
+  pending_radius_tolerance_ratio: 0.20
+
+dashboard:
+  pane_width: 480
+  pane_height: 360
+
+logging:
+  interval_seconds: 1.0

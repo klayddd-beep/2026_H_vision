@@ -17,8 +17,41 @@
 
 ```text
 vision_target.py    单文件视觉算法、V4L2 采集、ROS2 节点和可选画面显示
+demo1.py            Windows 原四宫格与滑块调参入口
+demo2.py            Windows 香橙派逻辑模拟入口（单检测画面）
+vision_config.yaml  Demo 1 的可保存调参配置
 README.md           部署、接口和调试说明
 ```
+
+## Windows Demo
+
+两个 Windows 入口与 `vision_target.py` 放在同一目录，共用同一套识别核心，避免复制算法后出现参数和逻辑不一致。
+
+原 Windows 四宫格调参版本现在使用：
+
+```powershell
+python demo1.py --camera 0 --config vision_config.yaml
+```
+
+香橙派运行逻辑的 Windows 验证版本使用：
+
+```powershell
+python demo2.py --camera 0
+```
+
+`demo2.py` 默认从 `OFF` 启动，窗口只显示最终选中的圆、十字、目标中心和状态。按键与 ROS2 模式值完全对应：
+
+| 按键 | 模式 |
+|---:|---|
+| `0` | OFF |
+| `1` | HIGH_TARGET |
+| `2` | TRANSITION |
+| `3` | LOW_CROSS |
+| `Q` / `Esc` | 退出 |
+
+终端中的 `vision_status` 对应 ROS2
+`/land_air/vision_status`；`fine_data` 对应 `/fine_data`。无效状态下
+`fine_data` 显示为 `null`，表示香橙派节点不会发布旧误差。
 
 ## 环境要求
 
