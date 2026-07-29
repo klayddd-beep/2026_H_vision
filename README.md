@@ -7,8 +7,9 @@
 ## 功能
 
 - `HIGH_TARGET`：双圆识别并使用中心十字复核，适合完整标靶可见时。
-- `TRANSITION`：十字稳定前使用双圆中心，连续确认后切换到十字；圆环出视野后继续使用已确认的十字。
+- `TRANSITION`：只要求物理内圆环和中心十字同时有效，外圆允许已经超出视野。
 - `LOW_CROSS`：先把粗笔画的两条平行边配对为中心线，再求两条近似正交中心线的交点；允许圆环部分或全部超出视野。
+- 所有蓝色圆框都吸附到黑色圆环的外侧边缘，不在同一条黑线的内外边缘之间跳动。
 - 新摄像头将圆环与十字交点拍得很清晰、导致完整圆轮廓断开时，会以已验证十字中心为唯一圆心扫描 30/50 双半径边缘；不会在全画面放宽圆置信度。
 - 连续多帧确认、中心/半径跳变拒绝、短时丢失保持和 EMA 平滑。
 - 只在目标有效时发布中心误差，失效时不会发布旧坐标冒充当前结果。
@@ -150,7 +151,7 @@ python3 vision_target.py --ros2 --ros-args -p show_dashboard:=false
 |---:|---|---|
 | 0 | OFF | 停止识别和误差发布 |
 | 1 | HIGH_TARGET | 完整双圆 + 十字复核 |
-| 2 | TRANSITION | 十字未稳定时用圆心，稳定后切到十字 |
+| 2 | TRANSITION | 内圆外沿 + 中心十字同时验证 |
 | 3 | LOW_CROSS | 低空十字交点 |
 
 切换示例：
@@ -219,6 +220,10 @@ ros2 param dump /land_air_vision
 | `circle.diameter_ratio_tolerance` | 0.18 | 30/50 圆径比例容差 |
 | `circle.enable_cross_guided_recovery` | 1 | 圆轮廓断开时启用十字中心约束的双半径恢复 |
 | `circle.cross_guided_min_visible_fraction` | 0.82 | 恢复圆至少应位于画面内的圆周比例 |
+| `circle.outer_edge_search_ratio` | 0.20 | 从候选半径向外搜索黑色圆环外沿的范围 |
+| `circle.outer_edge_relative_support` | 0.65 | 外沿相对该圆最强边缘的最低支持率 |
+| `transition.inner_min_radius_ratio` | 0.10 | Mode 2 内圆外沿相对图像短边的最小半径 |
+| `transition.inner_edge_separation_expected_ratio` | 0.125 | 2 cm 线宽相对内圆外沿半径的预期比例 |
 | `cross.max_segments` | 80 | 模式 2/3 参与组合的最长线段上限 |
 | `cross.parallel_tolerance_deg` | 9.0 | 同一粗笔画两条边的平行角容差 |
 | `cross.min_stroke_width_px` | 4.0 | 可配对的最小笔画像素宽度 |
@@ -264,7 +269,7 @@ python3 vision_target.py --ros2 --ros-args \
 4. 查看 `/land_air/vision_status`，确认连续跟踪时 `valid=1`。
 5. 平移标靶，检查 `/fine_data` 的左右、上下符号。
 6. 改变相机高度，检查圆半径响应和 `rejected_radius_jump` 日志。
-7. 按无人机任务顺序切换 `1→2→3`，遮挡或移出圆环，确认黄色十字仍被标出；十字交点移出画面后应立即成为无效状态。
+7. 按 `1→2→3` 切换：Mode 1 应标出两个圆；Mode 2 外圆出界后仍标出内圆和十字；Mode 3 只要求十字。十字交点移出画面后应立即无效。
 8. 最后再接入飞控闭环；目标无效时控制端必须停止使用旧误差。
 
 ## 与 Demo 总体框架的接口对应
@@ -275,7 +280,7 @@ python3 vision_target.py --ros2 --ros-args \
 - 只在当前帧目标有效时向 `/fine_data` 发布 `[dx_px, dy_px]`。
 - 无效、获取中、短时保持和丢失状态均停止发布误差，不用历史中心冒充当前结果。
 - 向 `/land_air/vision_status` 发布显示和记录状态，不直接参与飞控闭环。
-- 高空使用双圆并以十字复核；过渡阶段先用圆心，十字连续稳定后切换；低空使用正交十字交点。
+- 高空使用双圆并以十字复核；过渡阶段严格使用内圆加十字；低空只使用正交十字交点。
 - 所有识别、滤波和跳变门限均作为 ROS2 参数集中配置，没有散落在任务状态逻辑中。
 
 ## 常见问题

@@ -39,6 +39,9 @@ circle:
   # already validated cross center to scan for the 30/50 radial edge pair.
   enable_cross_guided_recovery: 1
   cross_guided_min_visible_fraction: 0.82
+  # Always draw/track the larger-radius edge of each black ring stroke.
+  outer_edge_search_ratio: 0.20
+  outer_edge_relative_support: 0.65
   require_cross_validation: 1
   cross_validation_distance_outer_radius_ratio: 0.20
   cross_validation_min_distance_px: 14.0
@@ -63,9 +66,12 @@ cross:
   min_confidence: 0.52
 
 transition:
-  center_agreement_px: 14.0
-  center_agreement_outer_radius_ratio: 0.10
-  cross_stable_frames: 5
+  # Mode 2: inner ring outer edge + orthogonal cross. The two Canny edges of
+  # the 2 cm black stroke should be separated by roughly 12.5% of its radius.
+  inner_min_radius_ratio: 0.10
+  inner_edge_separation_expected_ratio: 0.125
+  inner_edge_separation_min_ratio: 0.06
+  inner_edge_separation_max_ratio: 0.22
 
 filter:
   ema_alpha: 0.38

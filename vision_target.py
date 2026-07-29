@@ -65,6 +65,8 @@ def embedded_config() -> Dict[str, Any]:
             "min_confidence": 0.70,
             "enable_cross_guided_recovery": 1,
             "cross_guided_min_visible_fraction": 0.82,
+            "outer_edge_search_ratio": 0.20,
+            "outer_edge_relative_support": 0.65,
             "require_cross_validation": 1,
             "cross_validation_distance_outer_radius_ratio": 0.20,
             "cross_validation_min_distance_px": 14.0,
@@ -87,9 +89,10 @@ def embedded_config() -> Dict[str, Any]:
             "min_confidence": 0.52,
         },
         "transition": {
-            "center_agreement_px": 14.0,
-            "center_agreement_outer_radius_ratio": 0.10,
-            "cross_stable_frames": 5,
+            "inner_min_radius_ratio": 0.10,
+            "inner_edge_separation_expected_ratio": 0.125,
+            "inner_edge_separation_min_ratio": 0.06,
+            "inner_edge_separation_max_ratio": 0.22,
         },
         "filter": {
             "ema_alpha": 0.38,
@@ -179,6 +182,8 @@ def validate_config(config: Dict[str, Any]) -> None:
         "circle.min_confidence",
         "circle.enable_cross_guided_recovery",
         "circle.cross_guided_min_visible_fraction",
+        "circle.outer_edge_search_ratio",
+        "circle.outer_edge_relative_support",
         "circle.require_cross_validation",
         "circle.cross_validation_distance_outer_radius_ratio",
         "circle.cross_validation_min_distance_px",
@@ -197,9 +202,10 @@ def validate_config(config: Dict[str, Any]) -> None:
         "cross.ray_band_px",
         "cross.min_ray_support",
         "cross.min_confidence",
-        "transition.center_agreement_px",
-        "transition.center_agreement_outer_radius_ratio",
-        "transition.cross_stable_frames",
+        "transition.inner_min_radius_ratio",
+        "transition.inner_edge_separation_expected_ratio",
+        "transition.inner_edge_separation_min_ratio",
+        "transition.inner_edge_separation_max_ratio",
         "filter.ema_alpha",
         "filter.radius_ema_alpha",
         "tracking.acquire_frames",
@@ -239,6 +245,29 @@ def validate_config(config: Dict[str, Any]) -> None:
     if not 0.0 < minimum_visible <= 1.0:
         raise ValueError(
             "circle.cross_guided_min_visible_fraction must be in (0, 1]"
+        )
+    for key in (
+        "circle.outer_edge_search_ratio",
+        "circle.outer_edge_relative_support",
+        "transition.inner_min_radius_ratio",
+        "transition.inner_edge_separation_expected_ratio",
+        "transition.inner_edge_separation_min_ratio",
+        "transition.inner_edge_separation_max_ratio",
+    ):
+        value = float(config_value(config, key))
+        if not 0.0 < value <= 1.0:
+            raise ValueError("{} must be in (0, 1]".format(key))
+    if float(
+        config_value(
+            config, "transition.inner_edge_separation_min_ratio"
+        )
+    ) >= float(
+        config_value(
+            config, "transition.inner_edge_separation_max_ratio"
+        )
+    ):
+        raise ValueError(
+            "transition inner edge separation min must be below max"
         )
 
 
@@ -297,8 +326,6 @@ class TargetDetector:
     def __init__(self, config: Dict[str, Any]):
         self.config = config
         self.last_mode: Optional[str] = None
-        self.transition_cross_streak = 0
-        self.transition_cross_ready = False
         self.track_center: Optional[np.ndarray] = None
         self.track_radii: Optional[np.ndarray] = None
         self.track_misses = 0
@@ -309,8 +336,6 @@ class TargetDetector:
 
     def reset(self) -> None:
         self.last_mode = None
-        self.transition_cross_streak = 0
-        self.transition_cross_ready = False
         self.low_search_anchor = None
         self._clear_track()
 
@@ -611,6 +636,138 @@ class TargetDetector:
         ]
         return result
 
+    @staticmethod
+    def _radial_edge_profile(
+        edges: np.ndarray,
+        center: Tuple[float, float],
+        minimum_radius: int,
+        maximum_radius: int,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        height, width = edges.shape[:2]
+        radii = np.arange(
+            minimum_radius, maximum_radius + 1, dtype=np.float64
+        )
+        angles = np.linspace(
+            0.0, 2.0 * math.pi, 240, endpoint=False, dtype=np.float64
+        )
+        cosines = np.cos(angles)
+        sines = np.sin(angles)
+        sample_x = np.rint(
+            center[0] + radii[:, np.newaxis] * cosines[np.newaxis, :]
+        ).astype(np.int32)
+        sample_y = np.rint(
+            center[1] + radii[:, np.newaxis] * sines[np.newaxis, :]
+        ).astype(np.int32)
+        valid = (
+            (sample_x >= 0)
+            & (sample_x < width)
+            & (sample_y >= 0)
+            & (sample_y < height)
+        )
+        visible_fraction = np.mean(valid, axis=1)
+        clipped_x = np.clip(sample_x, 0, width - 1)
+        clipped_y = np.clip(sample_y, 0, height - 1)
+        edge_support_map = cv2.dilate(
+            edges, np.ones((3, 3), dtype=np.uint8), iterations=1
+        )
+        supported = valid & (edge_support_map[clipped_y, clipped_x] > 0)
+        valid_counts = np.maximum(np.sum(valid, axis=1), 1)
+        supports = np.sum(supported, axis=1) / valid_counts
+        return radii, supports, visible_fraction
+
+    @staticmethod
+    def _radial_peak_indices(
+        supports: np.ndarray,
+        visible_fraction: np.ndarray,
+        minimum_support: float,
+        minimum_visible_fraction: float,
+        maximum_peaks: int = 24,
+    ) -> List[int]:
+        eligible = [
+            index
+            for index in range(len(supports))
+            if supports[index] >= minimum_support
+            and visible_fraction[index] >= minimum_visible_fraction
+        ]
+        peak_indices: List[int] = []
+        for index in sorted(
+            eligible, key=lambda item: float(supports[item]), reverse=True
+        ):
+            if all(abs(index - existing) > 4 for existing in peak_indices):
+                peak_indices.append(index)
+            if len(peak_indices) >= maximum_peaks:
+                break
+        return peak_indices
+
+    def _snap_circles_to_outer_edges(
+        self,
+        edges: np.ndarray,
+        center: Tuple[float, float],
+        circles: List[Tuple[Tuple[float, float], float]],
+    ) -> List[Tuple[Tuple[float, float], float]]:
+        if not circles:
+            return []
+        minimum_dimension = min(edges.shape[:2])
+        minimum_radius = max(
+            5,
+            int(
+                minimum_dimension
+                * float(config_value(self.config, "circle.min_radius_ratio"))
+            ),
+        )
+        maximum_radius = max(
+            minimum_radius + 1,
+            int(
+                minimum_dimension
+                * float(config_value(self.config, "circle.max_radius_ratio"))
+            ),
+        )
+        radii, supports, visible = self._radial_edge_profile(
+            edges, center, minimum_radius, maximum_radius
+        )
+        search_ratio = float(
+            config_value(self.config, "circle.outer_edge_search_ratio")
+        )
+        relative_support = float(
+            config_value(
+                self.config, "circle.outer_edge_relative_support"
+            )
+        )
+        minimum_support = float(
+            config_value(self.config, "circle.min_edge_support")
+        )
+        minimum_visible = float(
+            config_value(
+                self.config,
+                "circle.cross_guided_min_visible_fraction",
+            )
+        )
+        snapped = []
+        for _, nominal_radius in circles:
+            lower = nominal_radius * (1.0 - search_ratio)
+            upper = nominal_radius * (1.0 + search_ratio)
+            indexes = np.flatnonzero(
+                (radii >= lower)
+                & (radii <= upper)
+                & (visible >= minimum_visible)
+            )
+            if indexes.size == 0:
+                snapped.append((center, float(nominal_radius)))
+                continue
+            local_maximum = float(np.max(supports[indexes]))
+            threshold = max(
+                minimum_support, relative_support * local_maximum
+            )
+            supported_indexes = indexes[supports[indexes] >= threshold]
+            if supported_indexes.size == 0:
+                snapped.append((center, float(nominal_radius)))
+                continue
+            # The requested overlay radius is the outside edge of the black
+            # stroke, never whichever of its two Canny edges scored first.
+            outer_index = int(supported_indexes[-1])
+            snapped.append((center, float(radii[outer_index])))
+        return snapped
+
     def _detect_circles_from_cross_center(
         self,
         gray: np.ndarray,
@@ -630,8 +787,7 @@ class TargetDetector:
         result = Detection(
             mode=MODE_HIGH, gray=gray, binary=binary, edges=edges
         )
-        height, width = edges.shape[:2]
-        minimum_dimension = min(height, width)
+        minimum_dimension = min(edges.shape[:2])
         minimum_radius = max(
             5,
             int(
@@ -646,35 +802,9 @@ class TargetDetector:
                 * float(config_value(self.config, "circle.max_radius_ratio"))
             ),
         )
-        radii = np.arange(
-            minimum_radius, maximum_radius + 1, dtype=np.float64
+        radii, supports, visible_fraction = self._radial_edge_profile(
+            edges, center, minimum_radius, maximum_radius
         )
-        angles = np.linspace(
-            0.0, 2.0 * math.pi, 240, endpoint=False, dtype=np.float64
-        )
-        sample_x = np.rint(
-            center[0]
-            + radii[:, np.newaxis] * np.cos(angles)[np.newaxis, :]
-        ).astype(np.int32)
-        sample_y = np.rint(
-            center[1]
-            + radii[:, np.newaxis] * np.sin(angles)[np.newaxis, :]
-        ).astype(np.int32)
-        valid = (
-            (sample_x >= 0)
-            & (sample_x < width)
-            & (sample_y >= 0)
-            & (sample_y < height)
-        )
-        visible_fraction = np.mean(valid, axis=1)
-        clipped_x = np.clip(sample_x, 0, width - 1)
-        clipped_y = np.clip(sample_y, 0, height - 1)
-        edge_support_map = cv2.dilate(
-            edges, np.ones((3, 3), dtype=np.uint8), iterations=1
-        )
-        supported = valid & (edge_support_map[clipped_y, clipped_x] > 0)
-        valid_counts = np.maximum(np.sum(valid, axis=1), 1)
-        supports = np.sum(supported, axis=1) / valid_counts
 
         minimum_support = float(
             config_value(self.config, "circle.min_edge_support")
@@ -685,26 +815,15 @@ class TargetDetector:
                 "circle.cross_guided_min_visible_fraction",
             )
         )
-        eligible = [
-            index
-            for index in range(len(radii))
-            if supports[index] >= minimum_support
-            and visible_fraction[index] >= minimum_visible
-        ]
-        if len(eligible) < 2:
+        peak_indices = self._radial_peak_indices(
+            supports,
+            visible_fraction,
+            minimum_support,
+            minimum_visible,
+        )
+        if len(peak_indices) < 2:
             result.reason = "cross_guided_fewer_than_two_radial_edges"
             return result
-
-        # A thick ring produces a short support plateau. Retain one radius per
-        # edge peak so adjacent pixels cannot form a fake 30/50 pair.
-        peak_indices: List[int] = []
-        for index in sorted(
-            eligible, key=lambda item: float(supports[item]), reverse=True
-        ):
-            if all(abs(index - existing) > 4 for existing in peak_indices):
-                peak_indices.append(index)
-            if len(peak_indices) >= 24:
-                break
 
         expected_ratio = float(
             config_value(self.config, "circle.expected_diameter_ratio")
@@ -777,6 +896,171 @@ class TargetDetector:
         result.circles = [
             (center, outer.radius),
             (center, inner.radius),
+        ]
+        return result
+
+    def _detect_inner_ring_from_cross_center(
+        self,
+        gray: np.ndarray,
+        binary: np.ndarray,
+        edges: np.ndarray,
+        center: Tuple[float, float],
+        expected_outer_edge_radius: Optional[float] = None,
+    ) -> Detection:
+        """Mode 2 detector: one inner-ring stroke plus the cross center."""
+        result = Detection(
+            mode=MODE_TRANSITION,
+            gray=gray,
+            binary=binary,
+            edges=edges,
+        )
+        minimum_dimension = min(edges.shape[:2])
+        minimum_radius = max(
+            5,
+            int(
+                minimum_dimension
+                * max(
+                    float(
+                        config_value(
+                            self.config, "circle.min_radius_ratio"
+                        )
+                    ),
+                    float(
+                        config_value(
+                            self.config,
+                            "transition.inner_min_radius_ratio",
+                        )
+                    ),
+                )
+            ),
+        )
+        maximum_radius = max(
+            minimum_radius + 1,
+            int(
+                minimum_dimension
+                * float(config_value(self.config, "circle.max_radius_ratio"))
+            ),
+        )
+        radii, supports, visible = self._radial_edge_profile(
+            edges, center, minimum_radius, maximum_radius
+        )
+        minimum_support = float(
+            config_value(self.config, "circle.min_edge_support")
+        )
+        minimum_visible = float(
+            config_value(
+                self.config,
+                "circle.cross_guided_min_visible_fraction",
+            )
+        )
+        peaks = self._radial_peak_indices(
+            supports,
+            visible,
+            minimum_support,
+            minimum_visible,
+        )
+        if len(peaks) < 2:
+            result.reason = "inner_ring_fewer_than_two_radial_edges"
+            return result
+
+        expected_separation = float(
+            config_value(
+                self.config,
+                "transition.inner_edge_separation_expected_ratio",
+            )
+        )
+        minimum_separation = float(
+            config_value(
+                self.config,
+                "transition.inner_edge_separation_min_ratio",
+            )
+        )
+        maximum_separation = float(
+            config_value(
+                self.config,
+                "transition.inner_edge_separation_max_ratio",
+            )
+        )
+        minimum_confidence = float(
+            config_value(self.config, "circle.min_confidence")
+        )
+        pairs = []
+        for outer_index in peaks:
+            for inner_index in peaks:
+                outer_radius = float(radii[outer_index])
+                inner_radius = float(radii[inner_index])
+                if outer_radius <= inner_radius:
+                    continue
+                separation_ratio = (
+                    outer_radius - inner_radius
+                ) / max(outer_radius, 1.0)
+                if not (
+                    minimum_separation
+                    <= separation_ratio
+                    <= maximum_separation
+                ):
+                    continue
+                separation_error = abs(
+                    separation_ratio - expected_separation
+                )
+                separation_tolerance = max(
+                    expected_separation - minimum_separation,
+                    maximum_separation - expected_separation,
+                    1e-6,
+                )
+                separation_score = max(
+                    0.0, 1.0 - separation_error / separation_tolerance
+                )
+                evidence_score = min(
+                    1.0,
+                    0.5
+                    * (
+                        float(supports[outer_index])
+                        + float(supports[inner_index])
+                    ),
+                )
+                confidence = (
+                    0.55 * separation_score + 0.45 * evidence_score
+                )
+                if confidence >= minimum_confidence:
+                    pairs.append(
+                        (
+                            outer_radius,
+                            inner_radius,
+                            confidence,
+                        )
+                    )
+
+        if not pairs:
+            result.reason = "no_supported_inner_ring_edge_pair"
+            return result
+
+        if expected_outer_edge_radius is not None:
+            selected = min(
+                pairs,
+                key=lambda item: (
+                    abs(item[0] - expected_outer_edge_radius)
+                    / max(expected_outer_edge_radius, 1.0),
+                    -item[2],
+                ),
+            )
+        else:
+            # If both rings remain visible at the Mode 1→2 boundary, the
+            # smaller valid stroke is the physical inner ring.
+            selected = min(pairs, key=lambda item: (item[0], -item[2]))
+
+        outer_edge_radius, _, confidence = selected
+        result.valid = True
+        result.center = center
+        result.raw_center = center
+        result.confidence = confidence
+        result.source = "inner_ring_from_cross"
+        result.reason = "ok"
+        result.circles = [
+            (
+                center,
+                float(outer_edge_radius),
+            )
         ]
         return result
 
@@ -864,6 +1148,9 @@ class TargetDetector:
         # The line intersection is a better projective center than an ellipse
         # center when the target plane is tilted. Rings validate identity; the
         # cross supplies the final center.
+        circle.circles = self._snap_circles_to_outer_edges(
+            edges, cross.center, circle.circles
+        )
         circle.center = cross.center
         circle.raw_center = cross.center
         circle.confidence = min(circle.confidence, cross.confidence)
@@ -1456,50 +1743,15 @@ class TargetDetector:
     def _detect_transition(
         self, gray: np.ndarray, binary: np.ndarray, edges: np.ndarray
     ) -> Detection:
-        circle = self._detect_circles(gray, binary, edges)
-        circle.mode = MODE_TRANSITION
-
         expected_center: Optional[Tuple[float, float]] = None
         maximum_distance: Optional[float] = None
-        if circle.valid and circle.center is not None and circle.circles:
-            expected_center = circle.center
-            outer_radius = max(radius for _, radius in circle.circles)
-            maximum_distance = max(
-                float(
-                    config_value(
-                        self.config,
-                        "circle.cross_validation_min_distance_px",
-                    )
-                ),
-                outer_radius
-                * float(
-                    config_value(
-                        self.config,
-                        "circle.cross_validation_distance_outer_radius_ratio",
-                    )
-                ),
-            )
-        elif self.transition_cross_ready and self.track_center is not None:
-            # Once rings and cross have agreed for several frames, continue
-            # tracking the cross when descent pushes the rings out of view.
+        if self.track_center is not None:
             expected_center = (
                 float(self.track_center[0]),
                 float(self.track_center[1]),
             )
-            tracked_outer_radius = (
-                float(self.track_radii[0])
-                if self.track_radii is not None
-                else 0.0
-            )
-            maximum_distance = max(
-                float(config_value(self.config, "tracking.max_center_jump_px")),
-                tracked_outer_radius
-                * float(
-                    config_value(
-                        self.config,
-                        "tracking.max_center_jump_outer_radius_ratio",
-                    )
-                ),
+            maximum_distance = float(
+                config_value(self.config, "tracking.max_center_jump_px")
             )
 
         cross = self._detect_cross(
@@ -1509,84 +1761,47 @@ class TargetDetector:
             expected_center=expected_center,
             maximum_center_distance=maximum_distance,
         )
-        if (
-            (not circle.valid or circle.center is None or not circle.circles)
-            and cross.valid
-            and cross.center is not None
-            and int(
-                config_value(
-                    self.config,
-                    "circle.enable_cross_guided_recovery",
-                )
+        cross.mode = MODE_TRANSITION
+        if not cross.valid or cross.center is None:
+            cross.valid = False
+            cross.center = None
+            cross.source = "none"
+            cross.reason = "inner_ring_requires_cross:{}".format(
+                cross.reason
             )
-        ):
-            recovered = self._detect_circles_from_cross_center(
-                gray, binary, edges, cross.center
-            )
-            if recovered.valid:
-                circle = recovered
-                circle.mode = MODE_TRANSITION
-            else:
-                circle.reason = "{}|{}".format(
-                    circle.reason, recovered.reason
-                )
-        required = max(
-            1,
-            int(config_value(self.config, "transition.cross_stable_frames")),
-        )
-
-        rings_and_cross_agree = (
-            circle.valid
-            and circle.center is not None
-            and cross.valid
-            and cross.center is not None
-        )
-        if rings_and_cross_agree:
-            self.transition_cross_streak += 1
-            if self.transition_cross_streak >= required:
-                self.transition_cross_ready = True
-        elif not self.transition_cross_ready:
-            self.transition_cross_streak = 0
-
-        if self.transition_cross_ready and cross.valid and cross.center is not None:
-            cross.mode = MODE_TRANSITION
-            cross.circles = circle.circles
-            if circle.valid:
-                cross.confidence = min(circle.confidence, cross.confidence)
-                cross.source = "transition_rings_plus_cross"
-            else:
-                cross.source = "transition_cross_only"
-            cross.reason = "ok"
             return cross
 
-        if circle.valid and circle.center is not None:
-            # The framework requires the circle center to remain usable while
-            # the cross is still acquiring or temporarily unavailable.
-            circle.segments = cross.segments
-            circle.selected_angles = cross.selected_angles
-            circle.selected_extents = cross.selected_extents
-            circle.source = "transition_circle_fallback"
-            if cross.valid:
-                circle.reason = "cross_stabilizing_{}_of_{}".format(
-                    self.transition_cross_streak, required
-                )
-            else:
-                circle.reason = "cross_unavailable:{}".format(cross.reason)
-            return circle
-
-        cross.mode = MODE_TRANSITION
-        cross.valid = False
-        cross.center = None
-        cross.source = "none"
-        cross.reason = "rings_unavailable_and_cross_not_ready:{}|{}".format(
-            circle.reason,
-            cross.reason,
+        expected_radius = None
+        if self.track_radii is not None and len(self.track_radii) > 0:
+            expected_radius = float(np.min(self.track_radii))
+        inner_ring = self._detect_inner_ring_from_cross_center(
+            gray,
+            binary,
+            edges,
+            cross.center,
+            expected_outer_edge_radius=expected_radius,
         )
+        if not inner_ring.valid or not inner_ring.circles:
+            cross.valid = False
+            cross.center = None
+            cross.source = "none"
+            cross.reason = "inner_ring_unavailable:{}".format(
+                inner_ring.reason
+            )
+            cross.confidence = min(
+                cross.confidence, inner_ring.confidence
+            )
+            return cross
+
+        cross.circles = inner_ring.circles
+        cross.confidence = min(cross.confidence, inner_ring.confidence)
+        cross.source = "transition_inner_ring_plus_cross"
+        cross.reason = "ok"
         return cross
 
     @staticmethod
     def _result_radii(result: Detection) -> Optional[np.ndarray]:
-        if len(result.circles) < 2:
+        if not result.circles:
             return None
         radii = sorted((float(radius) for _, radius in result.circles), reverse=True)
         return np.array(radii[:2], dtype=np.float64)
@@ -1672,8 +1887,7 @@ class TargetDetector:
             return
         center = (float(self.track_center[0]), float(self.track_center[1]))
         result.circles = [
-            (center, float(self.track_radii[0])),
-            (center, float(self.track_radii[1])),
+            (center, float(radius)) for radius in self.track_radii
         ]
 
     def _apply_tracking(self, result: Detection) -> Detection:
@@ -1821,6 +2035,19 @@ class TargetDetector:
             if not preserve_track:
                 self._clear_track()
                 self.low_search_anchor = None
+            elif mode == MODE_TRANSITION:
+                # Mode 2 tracks only the physical inner ring. Mode 1 radii are
+                # stored [outer, inner], so hand off the smaller outer-edge
+                # radius and discard the now irrelevant outer ring.
+                if self.track_radii is not None and len(self.track_radii) > 0:
+                    self.track_radii = np.array(
+                        [float(np.min(self.track_radii))],
+                        dtype=np.float64,
+                    )
+                self.track_misses = 0
+                self.pending_center = None
+                self.pending_radii = None
+                self.pending_count = 0
             elif mode == MODE_LOW:
                 # Mode 3 no longer trusts old ring radii, but retaining the
                 # confirmed Mode 2 center prevents acquisition on a ring
@@ -1833,8 +2060,6 @@ class TargetDetector:
                 self.low_search_anchor = self.track_center.copy()
             if mode != MODE_LOW:
                 self.low_search_anchor = None
-            self.transition_cross_streak = 0
-            self.transition_cross_ready = False
             self.last_mode = mode
 
         gray, binary, edges = self.preprocess(frame)
@@ -2705,6 +2930,8 @@ ROS_PARAMETER_PATHS = (
     "circle.min_confidence",
     "circle.enable_cross_guided_recovery",
     "circle.cross_guided_min_visible_fraction",
+    "circle.outer_edge_search_ratio",
+    "circle.outer_edge_relative_support",
     "circle.require_cross_validation",
     "circle.cross_validation_distance_outer_radius_ratio",
     "circle.cross_validation_min_distance_px",
@@ -2723,9 +2950,10 @@ ROS_PARAMETER_PATHS = (
     "cross.ray_band_px",
     "cross.min_ray_support",
     "cross.min_confidence",
-    "transition.center_agreement_px",
-    "transition.center_agreement_outer_radius_ratio",
-    "transition.cross_stable_frames",
+    "transition.inner_min_radius_ratio",
+    "transition.inner_edge_separation_expected_ratio",
+    "transition.inner_edge_separation_min_ratio",
+    "transition.inner_edge_separation_max_ratio",
     "filter.ema_alpha",
     "filter.radius_ema_alpha",
     "tracking.acquire_frames",
