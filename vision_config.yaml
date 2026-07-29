@@ -35,6 +35,10 @@ circle:
   min_contour_circularity: 0.42
   min_edge_support: 0.30
   min_confidence: 0.70
+  # If contour ellipses are broken at the circle/cross junctions, use an
+  # already validated cross center to scan for the 30/50 radial edge pair.
+  enable_cross_guided_recovery: 1
+  cross_guided_min_visible_fraction: 0.82
   require_cross_validation: 1
   cross_validation_distance_outer_radius_ratio: 0.20
   cross_validation_min_distance_px: 14.0

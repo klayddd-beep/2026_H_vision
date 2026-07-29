@@ -63,6 +63,8 @@ def embedded_config() -> Dict[str, Any]:
             "min_contour_circularity": 0.42,
             "min_edge_support": 0.30,
             "min_confidence": 0.70,
+            "enable_cross_guided_recovery": 1,
+            "cross_guided_min_visible_fraction": 0.82,
             "require_cross_validation": 1,
             "cross_validation_distance_outer_radius_ratio": 0.20,
             "cross_validation_min_distance_px": 14.0,
@@ -175,6 +177,8 @@ def validate_config(config: Dict[str, Any]) -> None:
         "circle.min_contour_circularity",
         "circle.min_edge_support",
         "circle.min_confidence",
+        "circle.enable_cross_guided_recovery",
+        "circle.cross_guided_min_visible_fraction",
         "circle.require_cross_validation",
         "circle.cross_validation_distance_outer_radius_ratio",
         "circle.cross_validation_min_distance_px",
@@ -227,6 +231,15 @@ def validate_config(config: Dict[str, Any]) -> None:
     radius_alpha = float(config_value(config, "filter.radius_ema_alpha"))
     if not 0.0 < radius_alpha <= 1.0:
         raise ValueError("filter.radius_ema_alpha must be in (0, 1]")
+    minimum_visible = float(
+        config_value(
+            config, "circle.cross_guided_min_visible_fraction"
+        )
+    )
+    if not 0.0 < minimum_visible <= 1.0:
+        raise ValueError(
+            "circle.cross_guided_min_visible_fraction must be in (0, 1]"
+        )
 
 
 def load_config(path: Path) -> Dict[str, Any]:
@@ -598,10 +611,202 @@ class TargetDetector:
         ]
         return result
 
+    def _detect_circles_from_cross_center(
+        self,
+        gray: np.ndarray,
+        binary: np.ndarray,
+        edges: np.ndarray,
+        center: Tuple[float, float],
+    ) -> Detection:
+        """Recover the two rings when cross junctions break ellipse contours.
+
+        The official target connects both rings to the cross. A sharp camera
+        can therefore turn each white quadrant into a closed contour while the
+        actual rings become disconnected arcs. Once the orthogonal cross has
+        supplied a center, scan radial edge support around only that center and
+        still require the official 30/50 ratio. This is a constrained fallback,
+        not a general Hough search over the scene.
+        """
+        result = Detection(
+            mode=MODE_HIGH, gray=gray, binary=binary, edges=edges
+        )
+        height, width = edges.shape[:2]
+        minimum_dimension = min(height, width)
+        minimum_radius = max(
+            5,
+            int(
+                minimum_dimension
+                * float(config_value(self.config, "circle.min_radius_ratio"))
+            ),
+        )
+        maximum_radius = max(
+            minimum_radius + 1,
+            int(
+                minimum_dimension
+                * float(config_value(self.config, "circle.max_radius_ratio"))
+            ),
+        )
+        radii = np.arange(
+            minimum_radius, maximum_radius + 1, dtype=np.float64
+        )
+        angles = np.linspace(
+            0.0, 2.0 * math.pi, 240, endpoint=False, dtype=np.float64
+        )
+        sample_x = np.rint(
+            center[0]
+            + radii[:, np.newaxis] * np.cos(angles)[np.newaxis, :]
+        ).astype(np.int32)
+        sample_y = np.rint(
+            center[1]
+            + radii[:, np.newaxis] * np.sin(angles)[np.newaxis, :]
+        ).astype(np.int32)
+        valid = (
+            (sample_x >= 0)
+            & (sample_x < width)
+            & (sample_y >= 0)
+            & (sample_y < height)
+        )
+        visible_fraction = np.mean(valid, axis=1)
+        clipped_x = np.clip(sample_x, 0, width - 1)
+        clipped_y = np.clip(sample_y, 0, height - 1)
+        edge_support_map = cv2.dilate(
+            edges, np.ones((3, 3), dtype=np.uint8), iterations=1
+        )
+        supported = valid & (edge_support_map[clipped_y, clipped_x] > 0)
+        valid_counts = np.maximum(np.sum(valid, axis=1), 1)
+        supports = np.sum(supported, axis=1) / valid_counts
+
+        minimum_support = float(
+            config_value(self.config, "circle.min_edge_support")
+        )
+        minimum_visible = float(
+            config_value(
+                self.config,
+                "circle.cross_guided_min_visible_fraction",
+            )
+        )
+        eligible = [
+            index
+            for index in range(len(radii))
+            if supports[index] >= minimum_support
+            and visible_fraction[index] >= minimum_visible
+        ]
+        if len(eligible) < 2:
+            result.reason = "cross_guided_fewer_than_two_radial_edges"
+            return result
+
+        # A thick ring produces a short support plateau. Retain one radius per
+        # edge peak so adjacent pixels cannot form a fake 30/50 pair.
+        peak_indices: List[int] = []
+        for index in sorted(
+            eligible, key=lambda item: float(supports[item]), reverse=True
+        ):
+            if all(abs(index - existing) > 4 for existing in peak_indices):
+                peak_indices.append(index)
+            if len(peak_indices) >= 24:
+                break
+
+        expected_ratio = float(
+            config_value(self.config, "circle.expected_diameter_ratio")
+        )
+        ratio_tolerance = float(
+            config_value(self.config, "circle.diameter_ratio_tolerance")
+        )
+        best_pair: Optional[
+            Tuple[CircleCandidate, CircleCandidate]
+        ] = None
+        best_score = -1.0
+        for outer_index in peak_indices:
+            for inner_index in peak_indices:
+                outer_radius = float(radii[outer_index])
+                inner_radius = float(radii[inner_index])
+                if outer_radius <= inner_radius:
+                    continue
+                radius_ratio = inner_radius / outer_radius
+                ratio_error = abs(radius_ratio - expected_ratio)
+                if ratio_error > ratio_tolerance:
+                    continue
+                outer_support = float(supports[outer_index])
+                inner_support = float(supports[inner_index])
+                ratio_score = 1.0 - ratio_error / max(
+                    ratio_tolerance, 1e-6
+                )
+                evidence_score = min(
+                    1.0, 0.5 * (outer_support + inner_support)
+                )
+                pair_score = (
+                    0.38 * ratio_score
+                    + 0.38
+                    + 0.24 * evidence_score
+                )
+                if pair_score > best_score:
+                    best_score = pair_score
+                    best_pair = (
+                        CircleCandidate(
+                            center,
+                            outer_radius,
+                            outer_support,
+                            "cross_guided_radial",
+                        ),
+                        CircleCandidate(
+                            center,
+                            inner_radius,
+                            inner_support,
+                            "cross_guided_radial",
+                        ),
+                    )
+
+        if best_pair is None:
+            result.reason = "cross_guided_no_30_50_radial_pair"
+            return result
+        minimum_confidence = float(
+            config_value(self.config, "circle.min_confidence")
+        )
+        if best_score < minimum_confidence:
+            result.reason = "cross_guided_confidence_below_threshold"
+            result.confidence = max(0.0, best_score)
+            return result
+
+        outer, inner = best_pair
+        result.valid = True
+        result.center = center
+        result.raw_center = center
+        result.confidence = min(1.0, max(0.0, best_score))
+        result.source = "cross_guided_radial_circles"
+        result.reason = "ok"
+        result.circles = [
+            (center, outer.radius),
+            (center, inner.radius),
+        ]
+        return result
+
     def _detect_high_validated(
         self, gray: np.ndarray, binary: np.ndarray, edges: np.ndarray
     ) -> Detection:
         circle = self._detect_circles(gray, binary, edges)
+        cross: Optional[Detection] = None
+        original_circle_reason = circle.reason
+        if (
+            (not circle.valid or circle.center is None or not circle.circles)
+            and int(
+                config_value(
+                    self.config,
+                    "circle.enable_cross_guided_recovery",
+                )
+            )
+        ):
+            cross = self._detect_cross(gray, binary, edges)
+            if cross.valid and cross.center is not None:
+                recovered = self._detect_circles_from_cross_center(
+                    gray, binary, edges, cross.center
+                )
+                if recovered.valid:
+                    circle = recovered
+                else:
+                    circle.reason = "{}|{}".format(
+                        original_circle_reason, recovered.reason
+                    )
+
         if not circle.valid or circle.center is None or not circle.circles:
             return circle
 
@@ -620,13 +825,23 @@ class TargetDetector:
                 )
             ),
         )
-        cross = self._detect_cross(
-            gray,
-            binary,
-            edges,
-            expected_center=circle.center,
-            maximum_center_distance=maximum_distance,
-        )
+        if (
+            cross is None
+            or not cross.valid
+            or cross.center is None
+            or math.hypot(
+                cross.center[0] - circle.center[0],
+                cross.center[1] - circle.center[1],
+            )
+            > maximum_distance
+        ):
+            cross = self._detect_cross(
+                gray,
+                binary,
+                edges,
+                expected_center=circle.center,
+                maximum_center_distance=maximum_distance,
+            )
         circle.segments = cross.segments
         circle.selected_angles = cross.selected_angles
         circle.selected_extents = cross.selected_extents
@@ -652,7 +867,11 @@ class TargetDetector:
         circle.center = cross.center
         circle.raw_center = cross.center
         circle.confidence = min(circle.confidence, cross.confidence)
-        circle.source = "rings_plus_cross"
+        circle.source = (
+            "cross_guided_rings_plus_cross"
+            if circle.source == "cross_guided_radial_circles"
+            else "rings_plus_cross"
+        )
         circle.reason = "ok"
         return circle
 
@@ -1290,6 +1509,27 @@ class TargetDetector:
             expected_center=expected_center,
             maximum_center_distance=maximum_distance,
         )
+        if (
+            (not circle.valid or circle.center is None or not circle.circles)
+            and cross.valid
+            and cross.center is not None
+            and int(
+                config_value(
+                    self.config,
+                    "circle.enable_cross_guided_recovery",
+                )
+            )
+        ):
+            recovered = self._detect_circles_from_cross_center(
+                gray, binary, edges, cross.center
+            )
+            if recovered.valid:
+                circle = recovered
+                circle.mode = MODE_TRANSITION
+            else:
+                circle.reason = "{}|{}".format(
+                    circle.reason, recovered.reason
+                )
         required = max(
             1,
             int(config_value(self.config, "transition.cross_stable_frames")),
@@ -2463,6 +2703,8 @@ ROS_PARAMETER_PATHS = (
     "circle.min_contour_circularity",
     "circle.min_edge_support",
     "circle.min_confidence",
+    "circle.enable_cross_guided_recovery",
+    "circle.cross_guided_min_visible_fraction",
     "circle.require_cross_validation",
     "circle.cross_validation_distance_outer_radius_ratio",
     "circle.cross_validation_min_distance_px",

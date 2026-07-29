@@ -9,6 +9,7 @@
 - `HIGH_TARGET`：双圆识别并使用中心十字复核，适合完整标靶可见时。
 - `TRANSITION`：十字稳定前使用双圆中心，连续确认后切换到十字；圆环出视野后继续使用已确认的十字。
 - `LOW_CROSS`：先把粗笔画的两条平行边配对为中心线，再求两条近似正交中心线的交点；允许圆环部分或全部超出视野。
+- 新摄像头将圆环与十字交点拍得很清晰、导致完整圆轮廓断开时，会以已验证十字中心为唯一圆心扫描 30/50 双半径边缘；不会在全画面放宽圆置信度。
 - 连续多帧确认、中心/半径跳变拒绝、短时丢失保持和 EMA 平滑。
 - 只在目标有效时发布中心误差，失效时不会发布旧坐标冒充当前结果。
 - 模式只接受无人机状态机命令，不会由视觉结果自行切换。按 `1→2→3` 切换时会继承已确认中心，Mode 3 仍必须在当前帧重新确认粗十字。
@@ -216,6 +217,8 @@ ros2 param dump /land_air_vision
 | `circle.min_confidence` | 0.70 | 双圆最低置信度 |
 | `circle.require_cross_validation` | 1 | 高空模式是否强制十字复核 |
 | `circle.diameter_ratio_tolerance` | 0.18 | 30/50 圆径比例容差 |
+| `circle.enable_cross_guided_recovery` | 1 | 圆轮廓断开时启用十字中心约束的双半径恢复 |
+| `circle.cross_guided_min_visible_fraction` | 0.82 | 恢复圆至少应位于画面内的圆周比例 |
 | `cross.max_segments` | 80 | 模式 2/3 参与组合的最长线段上限 |
 | `cross.parallel_tolerance_deg` | 9.0 | 同一粗笔画两条边的平行角容差 |
 | `cross.min_stroke_width_px` | 4.0 | 可配对的最小笔画像素宽度 |
